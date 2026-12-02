@@ -1,0 +1,319 @@
+"""The worker side of the V-Scheduler contract that ComfyUI implements in a node."""
+
+import asyncio
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+pytestmark = pytest.mark.asyncio
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = Path(tempfile.mkdtemp(prefix="comfyui-scheduler-"))
+SHARED = WORK / "shared"
+DATA = WORK / "data"
+WORKSPACE = WORK / "workspace"
+for directory in (SHARED, DATA, WORKSPACE / "output"):
+    directory.mkdir(parents=True, exist_ok=True)
+
+os.environ.setdefault("VOS_USERINFO_URL", "http://127.0.0.1:1")
+os.environ["COMFYUI_DATA_DIR"] = str(DATA)
+os.environ["COMFYUI_MODEL_INDEX"] = str(WORK / "projection")
+os.environ["COMFYUI_MODEL_HUB_MOUNT"] = str(SHARED)
+os.environ["COMFYUI_MODEL_HUB_URL"] = "http://127.0.0.1:1"
+
+sys.path.insert(0, str(ROOT / "vos"))
+
+import scheduler  # noqa: E402
+
+TOKEN = "a" * 64
+AUTH = {"Authorization": "Bearer " + TOKEN}
+GRAPH = {"1": {"class_type": "KSampler", "inputs": {"seed": 1}}}
+PIXELS = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+
+
+def attempt():
+    return str(uuid.uuid4())
+
+
+@pytest.fixture(autouse=True)
+def clean_state():
+    """Each test gets a fresh attempt store and weight-transfer directory."""
+    shutil.rmtree(DATA / "scheduler", ignore_errors=True)
+    shutil.rmtree(DATA / "weight-transfers", ignore_errors=True)
+    yield
+
+
+def weight_file():
+    path = SHARED / "export" / "hf" / "Org" / "demo" / "current" / "model.safetensors"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"weights" * 100)
+    return path
+
+
+def shared_manifest(path, model_id="demo-model"):
+    return {"model_id": model_id, "source": "shared", "files": [{
+        "file_id": "model", "path": path.name, "size_bytes": path.stat().st_size,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "shared_path": "export/hf/Org/demo/current/model.safetensors"}]}
+
+
+class FakeComfy:
+    """Stand-in for the local ComfyUI the worker drives."""
+
+    def __init__(self, image):
+        self.image = image
+        self.interrupts = 0
+
+    async def handle(self, request):
+        if request.path == "/prompt":
+            return web.json_response({"prompt_id": "p1"})
+        if request.path == "/history/p1":
+            return web.json_response({"p1": {
+                "status": {"completed": True, "status_str": "success"},
+                "outputs": {"7": {"images": [{"filename": self.image.name,
+                                              "subfolder": "", "type": "output"}]}}}})
+        if request.path == "/queue":
+            return web.json_response({"queue_running": [], "queue_pending": []})
+        if request.path == "/interrupt":
+            self.interrupts += 1
+            return web.json_response({})
+        raise web.HTTPNotFound()
+
+
+class Worker:
+    def __init__(self, comfy, upstream, executions, transfers):
+        self.comfy = comfy
+        self.upstream = upstream
+        self.executions = executions
+        self.transfers = transfers
+        self.client = None
+
+    async def stop(self):
+        for task in list(self.executions.tasks.values()):
+            task.cancel()
+        await asyncio.gather(*self.executions.tasks.values(), return_exceptions=True)
+        await self.client.close()
+        await self.upstream.close()
+
+
+async def make_worker(models):
+    image = WORKSPACE / "output" / "shot.png"
+    image.write_bytes(PIXELS)
+    comfy = FakeComfy(image)
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", comfy.handle)
+    upstream = TestServer(application)
+    await upstream.start_server()
+
+    async def local():
+        return upstream.port, WORKSPACE
+
+    async def catalog():
+        return models
+
+    transfers = scheduler.Transfers(DATA / "weight-transfers", SHARED)
+    executions = scheduler.Executions(DATA / "scheduler", local)
+    app = web.Application()
+    scheduler.install(app, transfers, executions, catalog, TOKEN)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    worker = Worker(comfy, upstream, executions, transfers)
+    worker.client = client
+    return worker
+
+
+async def test_rejects_missing_channel_token():
+    worker = await make_worker({})
+    try:
+        assert (await worker.client.get("/scheduler/capabilities")).status == 401
+        assert (await worker.client.get("/scheduler/model-hub")).status == 401
+    finally:
+        await worker.stop()
+
+
+async def test_capabilities_describe_protocol_and_models():
+    worker = await make_worker({"demo-model": {"model_id": "hf://Org/demo"}})
+    try:
+        body = await (await worker.client.get("/scheduler/capabilities", headers=AUTH)).json()
+        assert body["protocol_version"] == 1
+        assert body["weight_model_delete"] is True
+        assert body["async_models"] == [{"id": "demo-model", "task_type": scheduler.TASK_TYPE}]
+        assert body["execution_settings"]
+    finally:
+        await worker.stop()
+
+
+async def test_worker_advertises_only_verified_transfers():
+    path = weight_file()
+    transfers = scheduler.Transfers(DATA / "weight-transfers", SHARED)
+    receipt = transfers.create(shared_manifest(path))
+    assert transfers.models() == {}
+    transfers.complete(receipt["transfer_id"])
+    assert list(transfers.models()) == ["demo-model"]
+
+
+async def test_model_hub_reports_share_state():
+    worker = await make_worker({})
+    try:
+        body = await (await worker.client.get("/scheduler/model-hub", headers=AUTH)).json()
+        assert body["state"] == "ready"
+    finally:
+        await worker.stop()
+
+
+async def test_transfer_without_shared_source_is_rejected():
+    worker = await make_worker({})
+    try:
+        response = await worker.client.post("/scheduler/transfers", headers=AUTH,
+                                            json={"model_id": "demo", "files": []})
+        assert response.status == 409
+    finally:
+        await worker.stop()
+
+
+async def test_transfer_verifies_then_deletes():
+    path = weight_file()
+    worker = await make_worker({})
+    try:
+        receipt = await (await worker.client.post("/scheduler/transfers", headers=AUTH,
+                                                 json=shared_manifest(path))).json()
+        assert receipt["verified"] is False
+        verified = await (await worker.client.post(
+            f"/scheduler/transfers/{receipt['transfer_id']}/complete", headers=AUTH)).json()
+        assert verified["verified"] is True
+        again = await (await worker.client.get(
+            f"/scheduler/transfers/{receipt['transfer_id']}", headers=AUTH)).json()
+        assert again["verified"] is True
+        removed = await (await worker.client.delete(
+            "/scheduler/transfers/models/demo-model", headers=AUTH)).json()
+        assert removed["deleted_transfers"] == 1
+    finally:
+        await worker.stop()
+
+
+async def test_transfer_rejects_wrong_checksum():
+    path = weight_file()
+    manifest = shared_manifest(path)
+    manifest["files"][0]["sha256"] = "b" * 64
+    worker = await make_worker({})
+    try:
+        receipt = await (await worker.client.post("/scheduler/transfers", headers=AUTH,
+                                                 json=manifest)).json()
+        response = await worker.client.post(
+            f"/scheduler/transfers/{receipt['transfer_id']}/complete", headers=AUTH)
+        assert response.status == 422
+    finally:
+        await worker.stop()
+
+
+async def test_unknown_transfer_is_not_found():
+    worker = await make_worker({})
+    try:
+        assert (await worker.client.get(
+            f"/scheduler/transfers/{'d' * 64}", headers=AUTH)).status == 404
+    finally:
+        await worker.stop()
+
+
+async def test_execution_runs_and_serves_output():
+    attempt_id = attempt()
+    worker = await make_worker({"demo-model": {"model_id": "hf://Org/demo"}})
+    try:
+        started = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "demo-model",
+                  "parameters": GRAPH})).json()
+        assert started["status"] == "running"
+        await asyncio.sleep(1.4)
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
+        assert state["status"] == "succeeded"
+        assert state["stopped"] is True
+        assert state["result"]["outputs"] == ["image_00.png"]
+        chunk = await (await worker.client.get(
+            f"/scheduler/executions/{attempt_id}/outputs/image_00.png?offset=0", headers=AUTH)).json()
+        assert chunk["size_bytes"] == len(PIXELS)
+        assert len(__import__("base64").b64decode(chunk["data_b64"])) == len(PIXELS)
+    finally:
+        await worker.stop()
+
+
+async def test_execution_rejects_conflicting_fence():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    try:
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+                                 json={"task_id": "t1", "fence": 1, "model_id": "demo-model",
+                                       "parameters": GRAPH})
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 2, "model_id": "demo-model", "parameters": GRAPH})
+        assert response.status == 409
+    finally:
+        await worker.stop()
+
+
+async def test_execution_rejects_empty_parameters():
+    worker = await make_worker({})
+    try:
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt()}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "demo-model", "parameters": {}})
+        assert response.status == 422
+    finally:
+        await worker.stop()
+
+
+async def test_output_missing_before_success():
+    worker = await make_worker({})
+    try:
+        assert (await worker.client.get(
+            f"/scheduler/executions/{attempt()}/outputs/image_00.png?offset=0",
+            headers=AUTH)).status == 404
+    finally:
+        await worker.stop()
+
+
+async def test_cancel_interrupts_the_local_run():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    try:
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+                                 json={"task_id": "t1", "fence": 1, "model_id": "demo-model",
+                                       "parameters": GRAPH})
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/cancel", headers=AUTH, json={"fence": 1})).json()
+        assert state["cancel_requested"] is True
+        assert worker.comfy.interrupts >= 1
+    finally:
+        await worker.stop()
+
+
+async def test_model_identifier_is_scheduler_safe():
+    assert scheduler.model_identifier(
+        {"access_path": "/data/export/hf/Comfy-Org/lotus/current"}) == "hf-comfy-org-lotus"
+    assert scheduler.model_identifier({"access_path": "", "model_id": "x"}).startswith("model-")
+
+
+async def test_worker_config_selects_only_comfyui():
+    os.environ.pop(scheduler.CONFIG_ENV, None)
+    assert scheduler.worker_config() is None
+    encode = __import__("base64").b64encode
+    os.environ[scheduler.CONFIG_ENV] = encode(
+        json.dumps({"mode": "application-backend-v1", "application": "other"}).encode()).decode()
+    try:
+        assert scheduler.worker_config() is None
+        os.environ[scheduler.CONFIG_ENV] = encode(
+            json.dumps({"mode": "application-backend-v1", "application": "comfyui"}).encode()).decode()
+        assert scheduler.worker_config()["application"] == "comfyui"
+    finally:
+        os.environ.pop(scheduler.CONFIG_ENV, None)
