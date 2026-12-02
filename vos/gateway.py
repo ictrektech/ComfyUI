@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from multidict import CIMultiDict
 from yarl import URL
 
 import models
+import scheduler
 from downloads import Downloads
 from patch_frontend import DISPATCHER, SCANNER
 
@@ -30,14 +32,56 @@ EDITOR = BASE + "editor/"
 COOKIE = "__Secure-vos-comfyui"
 VOS = Path(__file__).resolve().parent
 ROOT = VOS.parent
+WORKER = scheduler.worker_config()
+WORKER_SUBJECT = "v-scheduler-worker"
 DATA = Path(os.getenv("COMFYUI_DATA_DIR", "/data"))
-SHARED = Path(os.getenv("COMFYUI_MODEL_HUB_MOUNT", "/modelhub"))
+# A worker runs on a compute node, where the node agent mounts the share at /modelhub-shared.
+SHARED = Path(os.getenv("COMFYUI_MODEL_HUB_MOUNT", "/modelhub-shared" if WORKER else "/modelhub"))
 PROJECTION = Path(os.getenv("COMFYUI_MODEL_INDEX", "/run/comfyui/models"))
-USERINFO = os.environ["VOS_USERINFO_URL"]
+# Only an application instance has a VOS identity service to validate editor sessions against.
+USERINFO = "" if WORKER else os.environ["VOS_USERINFO_URL"]
 HUB = os.getenv("COMFYUI_MODEL_HUB_URL", "http://v-scheduler-model-hub:6005")
 SLOTS = max(1, min(4, int(os.getenv("COMFYUI_MAX_WORKERS", "1"))))
 IDLE = 600
 STARTUP_TIMEOUT = 180
+
+
+SCHEDULER_FILE = DATA / "scheduler.json"
+SCHEDULER = {"url": "", "token": "", "source": "none", "saved_at": None}
+
+
+def reload_scheduler_credentials():
+    """Saved credentials win, so a token entered in the panel applies immediately."""
+    url, token, saved_at, info = "", "", None, None
+    try:
+        info = SCHEDULER_FILE.stat()
+        value = json.loads(SCHEDULER_FILE.read_text())
+    except (OSError, ValueError, AttributeError):
+        value = {}
+    if isinstance(value, dict):
+        url = value.get("url") if isinstance(value.get("url"), str) else ""
+        token = value.get("token") if isinstance(value.get("token"), str) else ""
+        saved_at = info.st_mtime if info and url and token else None
+    source = "saved" if url and token else "none"
+    if not token:
+        url = (os.getenv("COMFYUI_SCHEDULER_URL") or "").rstrip("/")
+        token = os.getenv("COMFYUI_SCHEDULER_TOKEN") or ""
+        source = "environment" if token else "none"
+    SCHEDULER.update(url=url.rstrip("/"), token=token, source=source, saved_at=saved_at)
+
+
+def save_scheduler_credentials(url, token):
+    SCHEDULER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    pending = SCHEDULER_FILE.with_name("scheduler.json.tmp")
+    pending.unlink(missing_ok=True)
+    with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump({"url": url, "token": token}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.replace(SCHEDULER_FILE)
+    reload_scheduler_credentials()
+INTERNAL = secrets.token_urlsafe(32)
+reload_scheduler_credentials()
 STATIC = frozenset({"assets", "locales", "scripts", "extensions", "templates", "docs", "favicon.ico"})
 HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                  "te", "trailer", "transfer-encoding", "upgrade"})
@@ -87,6 +131,7 @@ class Login:
     token: str
     recheck: float
     active: bool = True
+    admin: bool = False
 
 
 @dataclass
@@ -97,6 +142,7 @@ class Worker:
     inflight: int = 0
     sockets: int = 0
     ready: bool = False
+    pinned: bool = False
 
 
 class Gateway:
@@ -132,27 +178,29 @@ class Gateway:
         subject = claims.get("sub") if isinstance(claims, dict) else None
         if not isinstance(subject, str) or not subject.strip() or len(subject) > 512 or claims.get("enable") != 1:
             raise web.HTTPUnauthorized()
-        return subject
+        return subject, (claims.get("data") or claims).get("role_code") == "system_admin"
 
     async def revalidate(self, login):
         if not login.active:
             raise web.HTTPUnauthorized()
         if login.recheck <= time.monotonic():
             try:
-                subject = await self.verify(login.token)
+                subject, admin = await self.verify(login.token)
             except web.HTTPUnauthorized:
                 login.active = False
                 raise
             if subject != login.subject:
                 login.active = False
                 raise web.HTTPUnauthorized()
+            login.admin = admin
             login.recheck = time.monotonic() + 30
 
     async def authenticate(self, request):
         authorization = request.headers.get("Authorization", "")
         if authorization.startswith("Bearer "):
             token = authorization[7:]
-            return Login(await self.verify(token), token, time.monotonic() + 30)
+            subject, admin = await self.verify(token)
+            return Login(subject, token, time.monotonic() + 30, admin=admin)
         login = self.sessions.get(request.cookies.get(COOKIE))
         if login is None:
             raise web.HTTPUnauthorized()
@@ -175,10 +223,11 @@ class Gateway:
         if not authorization.startswith("Bearer "):
             raise web.HTTPUnauthorized()
         token = authorization[7:]
-        subject = await self.verify(token)
+        subject, admin = await self.verify(token)
         changed = previous is not None and previous.subject != subject
         if previous and previous.active and not changed:
             previous.token, previous.recheck = token, time.monotonic() + 30
+            previous.admin = admin
         else:
             if previous:
                 previous.active = False
@@ -188,7 +237,7 @@ class Gateway:
                     login.active = False
                     self.sessions.pop(stale_key)
             key = secrets.token_urlsafe(32)
-            self.sessions[key] = Login(subject, token, time.monotonic() + 30)
+            self.sessions[key] = Login(subject, token, time.monotonic() + 30, admin=admin)
         response = web.json_response({"account_changed": changed}, headers={"Cache-Control": "no-store"})
         response.set_cookie(COOKIE, key, secure=True, httponly=True, samesite="Strict", path=BASE)
         return response
@@ -262,6 +311,8 @@ class Gateway:
                        TORCHINDUCTOR_CACHE_DIR=str(workspace / ".cache" / "torchinductor"),
                        VOS_COMFYUI_BUNDLED_NODES=str(VOS / "vendor"),
                        COMFYUI_VOS_SUB=login.subject,
+                       COMFYUI_INTERNAL_URL=f"http://127.0.0.1:8188{BASE}",
+                       COMFYUI_INTERNAL_TOKEN=INTERNAL,
                        PYTHONDONTWRITEBYTECODE="1")
             device = os.getenv("COMFYUI_DEVICE", "cpu")
             groups = shared_model_groups()
@@ -279,6 +330,13 @@ class Gateway:
                 start_new_session=True), port, time.monotonic(), inflight=1)
             self.workers[login.subject] = worker
             return worker
+
+    async def pinned(self):
+        """One long-lived ComfyUI process for Scheduler work, kept out of the idle sweep."""
+        worker = await self.worker(Login(WORKER_SUBJECT, "", float("inf")))
+        worker.pinned = True
+        await self.ready(worker)
+        return worker
 
     async def ready(self, worker):
         if worker.ready:
@@ -380,7 +438,8 @@ class Gateway:
                         "<head>", f'<head><script type="importmap">{import_map}</script>'
                         f'<script src="{BASE}storage.js" data-workspace="{scope}"></script>', 1
                     ).replace("</head>", f'<script src="{BASE}bridge.js" defer></script>'
-                              f'<script src="{BASE}model-downloads.js"></script></head>', 1)
+                              f'<script src="{BASE}model-downloads.js"></script>'
+                              f'<script src="{BASE}compute.js"></script></head>', 1)
                     headers.popall("Content-Length", None)
                     headers["Cache-Control"] = "no-store"
                     headers["Content-Type"] = "text/html; charset=utf-8"
@@ -434,6 +493,8 @@ class Gateway:
                     await self.downloads.refresh(self.http)
                     async with self.lock:
                         for subject, worker in list(self.workers.items()):
+                            if worker.pinned:
+                                continue
                             if worker.process.returncode is not None or (
                                 time.monotonic() - worker.touched > IDLE and await self.idle(worker)
                             ):
@@ -484,7 +545,214 @@ def app():
     app.router.add_get(BASE + "model-downloads/{batch:[0-9a-f]{32}}", gateway.model_downloads)
     app.router.add_route("*", EDITOR + "workspace/{scope:[0-9a-f]{32}}/{path:.*}", gateway.proxy)
     app.router.add_route("*", EDITOR + "{path:.*}", gateway.proxy)
+    add_compute(app, gateway)
     return app
+
+
+def require_internal(request):
+    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + INTERNAL):
+        raise web.HTTPUnauthorized()
+
+
+CREDENTIAL_URL = re.compile(r"https?://[^\s/?#]+(?::[0-9]{1,5})?(?:/[^\s?#]*)?")
+CREDENTIAL_TOKEN = re.compile(r"[0-9A-Za-z_.~+/-]{32,256}")
+
+
+def credential_status():
+    """What the panel shows; the token itself never leaves the gateway."""
+    return {"configured": bool(SCHEDULER["url"]) and len(SCHEDULER["token"]) >= 32,
+            "url": SCHEDULER["url"], "source": SCHEDULER["source"],
+            "saved_at": SCHEDULER["saved_at"]}
+
+
+def scheduler_client():
+    if not SCHEDULER["url"] or len(SCHEDULER["token"]) < 32:
+        raise web.HTTPServiceUnavailable(reason="V-Scheduler credentials are not configured")
+    return scheduler.Client(SCHEDULER["url"], SCHEDULER["token"])
+
+
+def shared_relative(entry):
+    """Path of a Model Hub model relative to the shared mount root."""
+    path = str(entry.get("access_path") or "")
+    if not path.startswith("/data/"):
+        raise web.HTTPUnprocessableEntity(reason="model is not published on the shared model hub")
+    return path[len("/data/"):].rstrip("/")
+
+
+async def model_manifest(session, hub_id):
+    """Scheduler weight manifest for one ready Model Hub model."""
+    async with session.get(HUB + "/api/v1/models?status=ready",
+                           timeout=aiohttp.ClientTimeout(total=8)) as response:
+        response.raise_for_status()
+        models = await response.json()
+    entry = next((row for row in models if isinstance(row, dict) and row.get("model_id") == hub_id), None)
+    if entry is None:
+        raise web.HTTPNotFound(reason="model is not ready on the model hub")
+    source = hub_id.split("://", 1)[0]
+    async with session.get(HUB + "/api/v1/models/repository-files",
+                           params={"source": source, "model_id": hub_id},
+                           timeout=aiohttp.ClientTimeout(total=8)) as response:
+        response.raise_for_status()
+        metadata = await response.json()
+    base = shared_relative(entry)
+    files = []
+    for row in metadata.get("files") or []:
+        path = str(row.get("path") or "")
+        if Path(path).suffix.lower() not in scheduler.WEIGHTS:
+            continue
+        files.append({"file_id": f"file_{len(files)}", "path": Path(path).name,
+                      "size_bytes": row["size"], "sha256": str(row["sha256"]).lower(),
+                      "shared_path": f"{base}/{path}"})
+        if len(files) == 32:
+            break
+    if not files:
+        raise web.HTTPUnprocessableEntity(reason="model has no weight files")
+    return scheduler.model_identifier(entry), files
+
+
+def add_compute(app, gateway):
+    """Node-facing placement and job routes, plus the worker contract."""
+    if WORKER:
+        transfers = scheduler.Transfers(DATA / "weight-transfers", SHARED)
+
+        async def local():
+            worker = await gateway.pinned()
+            return worker.port, gateway.workspace(WORKER_SUBJECT)[0]
+
+        async def models():
+            return transfers.models()
+
+        scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local),
+                          models, os.environ.get(scheduler.CHANNEL_ENV, ""))
+        return
+
+    async def require_admin(request):
+        login = await gateway.authenticate(request)
+        if not login.admin:
+            raise web.HTTPForbidden(reason="VOS administrator required")
+        return login
+
+    async def placements(request):
+        require_internal(request)
+        client = scheduler_client()
+        async with client.session() as session:
+            return web.json_response(await client.placements(session, APP))
+
+    async def run_job(request):
+        require_internal(request)
+        body = await request.json()
+        placement = body.get("placement") if isinstance(body, dict) else None
+        graph = body.get("graph") if isinstance(body, dict) else None
+        if not isinstance(placement, dict) or not isinstance(graph, dict):
+            raise web.HTTPBadRequest(reason="placement and graph are required")
+        client = scheduler_client()
+        async with client.session() as session:
+            state = await client.run(session, placement, graph, float(body.get("timeout", 900)))
+            images = await client.outputs(session, placement["deployment_id"], state)
+        return web.json_response({"images": [base64.b64encode(image).decode("ascii") for image in images]})
+
+    async def compute_credential(request):
+        await require_admin(request)
+        return web.json_response(credential_status())
+
+    async def compute_credential_save(request):
+        await require_admin(request)
+        body = json.loads(await request.read() or b"{}")
+        url = str(body.get("url") or "").strip() if isinstance(body, dict) else ""
+        token = str(body.get("token") or "").strip() if isinstance(body, dict) else ""
+        if not CREDENTIAL_URL.fullmatch(url) or not CREDENTIAL_TOKEN.fullmatch(token):
+            raise web.HTTPUnprocessableEntity(reason="invalid url or token")
+        save_scheduler_credentials(url, token)
+        return web.json_response(credential_status())
+
+    async def compute_credential_test(request):
+        await require_admin(request)
+        client = scheduler_client()
+        try:
+            async with client.session() as session:
+                report = await client.diagnose(session, APP)
+        except scheduler.Rejected as error:
+            return web.json_response({"ok": False, "code": error.code})
+        except (aiohttp.ClientError, TimeoutError):
+            return web.json_response({"ok": False, "code": "UNREACHABLE"})
+        except RuntimeError:
+            return web.json_response({"ok": False, "code": "INVALID_RESPONSE"})
+        return web.json_response({"ok": report["code"] == "OK", **report})
+
+    async def forwarded(action):
+        """Run a control-plane call and keep its business code for the panel."""
+        client = scheduler_client()
+        try:
+            async with client.session() as session:
+                return web.json_response(await action(client, session))
+        except scheduler.Rejected as error:
+            return web.json_response({"code": error.code}, status=error.status)
+        except (aiohttp.ClientError, TimeoutError):
+            return web.json_response({"code": "UNREACHABLE"}, status=502)
+        except (KeyError, ValueError):
+            return web.json_response({"code": "INVALID_RESPONSE"}, status=502)
+
+    async def compute_nodes(request):
+        await require_admin(request)
+
+        async def action(client, session):
+            return {"nodes": await client.nodes(session, APP),
+                    "deployments": await client.deployments(session, APP)}
+
+        return await forwarded(action)
+
+    async def compute_deploy(request):
+        await require_admin(request)
+        body = await request.json()
+
+        async def action(client, session):
+            nodes = await client.nodes(session, APP)
+            node = next((row for row in nodes
+                         if (row["kind"], row["id"]) == (body.get("kind"), body.get("node_id"))), None)
+            if node is None:
+                raise scheduler.Rejected("NODE_NOT_APPROVED", 403)
+            return await client.deploy(session, node, secrets.token_hex(16))
+
+        return await forwarded(action)
+
+    async def compute_change(request):
+        await require_admin(request)
+        deployment = request.match_info["deployment"]
+        action = request.match_info["action"]
+        if not re.fullmatch(r"[0-9a-f]{32}", deployment) or action not in ("start", "stop"):
+            raise web.HTTPBadRequest(reason="invalid deployment or action")
+        return await forwarded(lambda client, session: client.change(session, deployment, action))
+
+    async def compute_remove(request):
+        await require_admin(request)
+        deployment = request.match_info["deployment"]
+        if not re.fullmatch(r"[0-9a-f]{32}", deployment):
+            raise web.HTTPBadRequest(reason="invalid deployment id")
+        return await forwarded(lambda client, session: client.remove(session, deployment))
+
+    async def compute_register(request):
+        await require_admin(request)
+        body = await request.json()
+        deployment = str(body.get("deployment_id") or "")
+        hub_id = str(body.get("model_id") or "")
+        if not re.fullmatch(r"[0-9a-f]{32}", deployment) or not hub_id:
+            raise web.HTTPBadRequest(reason="deployment_id and model_id are required")
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as hub:
+            model_id, files = await model_manifest(hub, hub_id)
+        return await forwarded(
+            lambda client, session: client.register(session, deployment, model_id, files))
+
+    app.router.add_get(BASE + "compute/placements", placements)
+    app.router.add_post(BASE + "compute/jobs", run_job)
+    app.router.add_get(BASE + "compute.js", static("compute.js"))
+    app.router.add_get(BASE + "compute/credential", compute_credential)
+    app.router.add_put(BASE + "compute/credential", compute_credential_save)
+    app.router.add_post(BASE + "compute/credential/test", compute_credential_test)
+    app.router.add_get(BASE + "compute/nodes", compute_nodes)
+    app.router.add_post(BASE + "compute/deployments", compute_deploy)
+    app.router.add_delete(BASE + "compute/deployments/{deployment}", compute_remove)
+    app.router.add_post(BASE + "compute/deployments/{deployment}/{action}", compute_change)
+    app.router.add_post(BASE + "compute/models", compute_register)
 
 
 if __name__ == "__main__":

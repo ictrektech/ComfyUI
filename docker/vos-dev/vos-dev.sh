@@ -19,7 +19,7 @@
 #   vos/*.html, vos/*.js    reload the page; the gateway serves them with no-cache
 #   vos/gateway.py          make vos-dev-reload
 #   comfy/, nodes.py        make vos-dev-reload; a new account also starts a new worker
-#   vos/patch_frontend.py   run python3 vos/patch_frontend.py in the container, reload
+#   vos/patch_frontend.py   make vos-dev applies it on every start; hard-reload the editor
 #
 # Environment overrides:
 #   VOS_DEV_PORT(38093)              host port for the dev gateway
@@ -216,6 +216,12 @@ cmd_up() {
 
   log "starting the dev container: image $COMFYUI_DEV_BASE_IMAGE, device $COMFYUI_DEV_DEVICE, gateway :${PORT}"
   compose up -d
+
+  # The image was built with an older patch_frontend.py, and the dev container is
+  # recreated from it on every start, so apply the current patches here. The script
+  # is idempotent: patches the image already carries are reported as applied.
+  compose exec -T "$SERVICE" python3 vos/patch_frontend.py \
+    || warn "frontend patches failed; the VOS sidebar entry stays hidden"
 
   if ! wait_healthy; then
     warn "the gateway did not answer in ${HEALTH_TIMEOUT}s; the route stays off, so the installed app keeps serving"
