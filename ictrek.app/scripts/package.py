@@ -28,6 +28,16 @@ PROFILES = {
     "COMFYUI_L4T_IMAGE": ["l4t"],
     "COMFYUI_THOR_SPARK_IMAGE": ["thor_spark"],
 }
+# Node profiles the Scheduler may deploy this same image to as a compute worker.
+WORKER_IMAGES = {
+    "amd-cuda": "COMFYUI_AMD_IMAGE",
+    "amd-cpu": "COMFYUI_AMD_WITHOUT_CUDA_IMAGE",
+    "arm-cuda": "COMFYUI_ARM_IMAGE",
+    "arm-cpu": "COMFYUI_ARM_WITHOUT_CUDA_IMAGE",
+    "jetson-orin": "COMFYUI_L4T_IMAGE",
+    "jetson-thor": "COMFYUI_THOR_SPARK_IMAGE",
+    "dgx-spark": "COMFYUI_THOR_SPARK_IMAGE",
+}
 def request(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json"}
@@ -117,6 +127,8 @@ def scheduler_release() -> str:
 
 
 def render(version: str, images: dict[str, str], stage: Path, scheduler: str) -> None:
+    images = {**images, "V_SCHEDULER_BACKEND_IMAGES": json.dumps(
+        {profile: images[variable] for profile, variable in WORKER_IMAGES.items()}, separators=(",", ":"))}
     stage.mkdir(parents=True)
     for name in ("manifest.yml", "configs.yml", "routers.yml", "README.zh-CN.md", "README.en.md"):
         text = (SRC / name).read_text(encoding="utf-8").replace("__APP_VERSION__", version)

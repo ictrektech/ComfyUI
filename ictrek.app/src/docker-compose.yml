@@ -1,3 +1,5 @@
+x-v-scheduler-backend-images: ${V_SCHEDULER_BACKEND_IMAGES}
+
 x-comfyui-env: &comfyui-env
   COMFYUI_VERSION: "__APP_VERSION__"
   COMFYUI_MAX_WORKERS: "${COMFYUI_MAX_WORKERS:-1}"
@@ -6,6 +8,8 @@ x-comfyui-env: &comfyui-env
   IMAGE_STUDIO_API_URL: "${IMAGE_STUDIO_API_URL:-http://image-studio-backend:5000}"
   IMAGE_STUDIO_TIMEOUT_SECONDS: "${IMAGE_STUDIO_TIMEOUT_SECONDS:-900}"
   IMAGE_STUDIO_POLL_SECONDS: "${IMAGE_STUDIO_POLL_SECONDS:-2}"
+  COMFYUI_SCHEDULER_URL: "${COMFYUI_SCHEDULER_URL:-}"
+  COMFYUI_SCHEDULER_TOKEN: "${COMFYUI_SCHEDULER_TOKEN:-}"
 
 x-comfyui: &comfyui
   restart: unless-stopped
