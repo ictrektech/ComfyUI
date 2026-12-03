@@ -292,7 +292,7 @@
       }
       for (const item of items) {
         const line = row(deploymentsBody)
-        cell(line, item.target_id)
+        cell(line, item.target_name)
         cell(line, item.last_error ? item.state + ' · ' + item.last_error : item.state)
         cell(line, item.endpoint || '')
         const actions = cell(line, '')

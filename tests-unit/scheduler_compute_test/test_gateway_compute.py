@@ -221,6 +221,7 @@ async def test_nodes_only_lists_targets_with_a_published_image():
         assert [row["id"] for row in body["nodes"]] == ["node-1"]
         assert body["nodes"][0]["image"] == "registry/comfyui:amd"
         assert [row["id"] for row in body["deployments"]] == [DEPLOYMENT]
+        assert body["deployments"][0]["target_name"] == "gpu"
     finally:
         await close(setup)
 

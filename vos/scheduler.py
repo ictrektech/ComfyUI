@@ -526,28 +526,41 @@ class Client:
             rows.extend({**row, "deployment_id": deployment["id"]} for row in models.get("items") or [])
         return rows
 
+    async def inventory(self, session):
+        """Registered nodes keyed by target, so a deployment can be named."""
+        data = await self.call(session, "GET", "managed-nodes")
+        return {(kind, node.get("id")): node
+                for kind, field in (("ssh", "items"), ("cluster", "cluster_nodes"))
+                for node in data.get(field) or []}
+
     async def nodes(self, session, app_id):
         """Managed nodes this application may deploy to, with the published image."""
-        inventory = await self.call(session, "GET", "managed-nodes")
+        inventory = await self.inventory(session)
         access = await self.call(session, "GET", f"backend-deployment-access/{app_id}")
         images = access.get("images") or {}
         approved = {(row.get("kind"), row.get("id"), row.get("profile"))
                     for row in access.get("targets") or []}
         rows = []
-        for kind, field in (("ssh", "items"), ("cluster", "cluster_nodes")):
-            for node in inventory.get(field) or []:
-                profile = node.get("profile")
-                if (kind, node.get("id"), profile) not in approved or profile not in images:
-                    continue
-                rows.append({"kind": kind, "id": node["id"], "profile": profile,
-                             "name": node.get("name") or node.get("hostname") or profile,
-                             "image": images[profile]})
+        for (kind, node_id), node in inventory.items():
+            profile = node.get("profile")
+            if (kind, node_id, profile) not in approved or profile not in images:
+                continue
+            rows.append({"kind": kind, "id": node_id, "profile": profile,
+                         "name": node.get("name") or node.get("hostname") or profile,
+                         "image": images[profile]})
         return rows
 
     async def deployments(self, session, app_id):
         data = await self.call(session, "GET", "backend-deployments")
-        return [row for row in data.get("items") or []
-                if row.get("app_id") == app_id and row.get("state") not in ("deleting", "removed")]
+        inventory = await self.inventory(session)
+        rows = []
+        for row in data.get("items") or []:
+            if row.get("app_id") != app_id or row.get("state") in ("deleting", "removed"):
+                continue
+            node = inventory.get((row.get("target_kind"), row.get("target_id"))) or {}
+            rows.append({**row,
+                         "target_name": node.get("name") or node.get("hostname") or row.get("target_id")})
+        return rows
 
     async def deploy(self, session, node, request_key):
         return await self.call(session, "POST", "backend-deployments", json={
