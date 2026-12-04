@@ -485,11 +485,16 @@ class Executions:
         except (aiohttp.ClientError, TimeoutError, ValueError):
             return None
         entry = history.get(prompt_id) if isinstance(history, dict) else None
-        if not isinstance(entry, dict) or not (entry.get("status") or {}).get("completed"):
+        if not isinstance(entry, dict):
+            return None
+        status = entry.get("status") or {}
+        if status.get("status_str") == "error":
+            return "failed", {"error": "Local execution failed"}
+        if not status.get("completed"):
             return None
         images = [image for node in (entry.get("outputs") or {}).values()
                   for image in node.get("images") or [] if image.get("type") == "output"]
-        if (entry["status"].get("status_str") != "success") or not images:
+        if status.get("status_str") != "success" or not images:
             return "failed", {"error": "Local execution failed"}
         return "succeeded", {"images": images}
 

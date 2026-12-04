@@ -72,11 +72,14 @@ class FakeComfy:
     def __init__(self, image):
         self.image = image
         self.interrupts = 0
+        self.fail = False
 
     async def handle(self, request):
         if request.path == "/prompt":
             return web.json_response({"prompt_id": "p1"})
         if request.path == "/history/p1":
+            if self.fail:
+                return web.json_response({"p1": {"status": {"completed": False, "status_str": "error"}}})
             return web.json_response({"p1": {
                 "status": {"completed": True, "status_str": "success"},
                 "outputs": {"7": {"images": [{"filename": self.image.name,
@@ -274,6 +277,23 @@ async def test_inspect_normalizes_saved_numeric_progress():
         response = await worker.client.post(
             f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})
         assert (await response.json())["progress"] == {"percent": 1.0}
+    finally:
+        await worker.stop()
+
+
+async def test_workflow_error_reports_terminal_failure():
+    attempt_id = attempt()
+    worker = await make_worker({"demo-model": {"model_id": "hf://Org/demo"}})
+    try:
+        worker.comfy.fail = True
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "demo-model", "parameters": GRAPH})
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})
+        state = await response.json()
+        assert state["status"] == "failed" and state["stopped"] is True
+        assert state["result"]["outputs"] == []
     finally:
         await worker.stop()
 
