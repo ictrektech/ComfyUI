@@ -311,6 +311,27 @@ async def test_stop_passes_the_scheduler_business_code_through():
         await close(setup)
 
 
+async def test_model_list_comes_from_the_ready_hub_catalog():
+    setup = await build()
+    try:
+        status, body = await call(setup, "get", "/models")
+        assert status == 200
+        assert body["models"] == ["hf://Org/demo"]
+    finally:
+        await close(setup)
+
+
+async def test_model_list_reports_an_unreachable_hub():
+    setup = await build()
+    try:
+        gateway.HUB = "http://127.0.0.1:1"
+        status, body = await call(setup, "get", "/models")
+        assert status == 502
+        assert body["code"] == "MODEL_HUB_UNREACHABLE"
+    finally:
+        await close(setup)
+
+
 async def test_register_requires_both_identifiers():
     setup = await build()
     try:

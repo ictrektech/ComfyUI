@@ -35,7 +35,10 @@
     start: ['启动', 'Start'],
     stop: ['停止', 'Stop'],
     state: ['状态', 'State'],
-    model: ['模型 ID', 'Model ID'],
+    model: ['模型', 'Model'],
+    chooseModel: ['选择模型…', 'Choose a model…'],
+    noModels: ['Model Hub 没有已就绪的模型', 'No ready model in Model Hub'],
+    modelHubUnreachable: ['无法读取 Model Hub 的模型列表。', 'Cannot read the Model Hub model list.'],
     deploy: ['部署', 'Deploy'],
     remove: ['删除', 'Remove'],
     register: ['登记', 'Register'],
@@ -76,7 +79,8 @@
     BACKEND_CLEANUP_FAILED: 'cleanupFailed',
     BACKEND_WEIGHT_CLEANUP_FAILED: 'cleanupFailed',
     BACKEND_MODEL_BINDING_CONFLICT: 'bindingConflict',
-    COMPUTE_MODEL_NOT_REGISTERED: 'modelNotRegistered'
+    COMPUTE_MODEL_NOT_REGISTERED: 'modelNotRegistered',
+    MODEL_HUB_UNREACHABLE: 'modelHubUnreachable'
   }
   const explain = (code, fallback = '') =>
     codes[code] ? t(codes[code]) : (code ? t('failed') + code : fallback)
@@ -102,7 +106,9 @@
     .vos-compute tbody tr:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
     .vos-compute .empty { opacity: .7; }
     .vos-compute .actions { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; justify-content: flex-end; }
-    .vos-compute .actions input { width: 8.5rem; }
+    .vos-compute .actions input, .vos-compute .actions select { width: 10rem; }
+    .vos-compute select { padding: .3rem .4rem; font: inherit; color: inherit; border-radius: 6px;
+      border: 1px solid var(--border-color, #484e5b); background: var(--comfy-input-bg, #1b1d23); }
     .vos-compute button { padding: .25rem .6rem; font: inherit; color: inherit; cursor: pointer; border-radius: 6px;
       border: 1px solid var(--border-color, #484e5b); background: var(--comfy-input-bg, #2c3038); }
     .vos-compute button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
@@ -248,6 +254,7 @@
     panel.append(status, error, connection.box, workers.box, deployments.box)
 
     const run = (action) => action().then(load).catch((exc) => { error.textContent = exc.message })
+    let readyModels = []
 
     function showCredential(state) {
       const when = state.saved_at ? new Date(state.saved_at * 1000).toLocaleString() : ''
@@ -283,6 +290,18 @@
       }
     }
 
+    function modelPicker() {
+      const select = document.createElement('select')
+      if (!readyModels.length) {
+        select.add(new Option(t('noModels'), ''))
+        select.disabled = true
+        return select
+      }
+      select.add(new Option(t('chooseModel'), ''))
+      for (const id of readyModels) select.add(new Option(id, id))
+      return select
+    }
+
     function drawDeployments(items) {
       deploymentsBody.replaceChildren()
       deployments.label.nodeValue = `${t('deployments')} (${items.length})`
@@ -307,13 +326,14 @@
         }
         if (item.state === 'running' || item.state === 'pending') change('stop', t('stop'))
         if (item.state === 'stopped' || item.state === 'failed') change('start', t('start'))
-        const model = document.createElement('input')
-        model.placeholder = t('model')
+        const model = modelPicker()
         const register = document.createElement('button')
         register.type = 'button'
         register.textContent = t('register')
+        register.disabled = !model.value
+        model.onchange = () => { register.disabled = !model.value }
         register.onclick = () => run(() => call('POST', 'compute/models',
-          { deployment_id: item.id, model_id: model.value.trim() }))
+          { deployment_id: item.id, model_id: model.value }))
         actions.append(model, register)
         const remove = document.createElement('button')
         remove.type = 'button'
@@ -328,6 +348,13 @@
     }
 
     async function loadRows() {
+      // A missing model list must not hide the nodes and deployments.
+      try {
+        readyModels = (await call('GET', 'compute/models')).models
+      } catch (exc) {
+        readyModels = []
+        error.textContent = exc.message
+      }
       const data = await call('GET', 'compute/nodes')
       drawNodes(data.nodes || [])
       drawDeployments(data.deployments || [])

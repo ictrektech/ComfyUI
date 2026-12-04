@@ -579,13 +579,19 @@ def shared_relative(entry):
     return path[len("/data/"):].rstrip("/")
 
 
-async def model_manifest(session, hub_id):
-    """Scheduler weight manifest for one ready Model Hub model."""
+async def ready_models(session):
+    """Model Hub entries the panel may register on a deployment."""
     async with session.get(HUB + "/api/v1/models?status=ready",
                            timeout=aiohttp.ClientTimeout(total=8)) as response:
         response.raise_for_status()
         models = await response.json()
-    entry = next((row for row in models if isinstance(row, dict) and row.get("model_id") == hub_id), None)
+    return [row for row in models if isinstance(row, dict) and row.get("model_id")]
+
+
+async def model_manifest(session, hub_id):
+    """Scheduler weight manifest for one ready Model Hub model."""
+    models = await ready_models(session)
+    entry = next((row for row in models if row.get("model_id") == hub_id), None)
     if entry is None:
         raise web.HTTPNotFound(reason="model is not ready on the model hub")
     source = hub_id.split("://", 1)[0]
@@ -730,6 +736,15 @@ def add_compute(app, gateway):
             raise web.HTTPBadRequest(reason="invalid deployment id")
         return await forwarded(lambda client, session: client.remove(session, deployment))
 
+    async def compute_models(request):
+        await require_admin(request)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as hub:
+                models = await ready_models(hub)
+        except (aiohttp.ClientError, TimeoutError):
+            return web.json_response({"code": "MODEL_HUB_UNREACHABLE"}, status=502)
+        return web.json_response({"models": sorted(str(row["model_id"]) for row in models)})
+
     async def compute_register(request):
         await require_admin(request)
         body = await request.json()
@@ -752,6 +767,7 @@ def add_compute(app, gateway):
     app.router.add_post(BASE + "compute/deployments", compute_deploy)
     app.router.add_delete(BASE + "compute/deployments/{deployment}", compute_remove)
     app.router.add_post(BASE + "compute/deployments/{deployment}/{action}", compute_change)
+    app.router.add_get(BASE + "compute/models", compute_models)
     app.router.add_post(BASE + "compute/models", compute_register)
 
 
