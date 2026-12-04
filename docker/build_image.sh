@@ -90,6 +90,8 @@ docker run --rm "${docker_args[@]}" -e "COMFYUI_DEVICE=$device" -e VOS_USERINFO_
     --entrypoint python3 "$image" vos/smoke.py
 if [[ "$mode" == --verify-only ]]; then exit 0; fi
 docker push "$image"
-docker manifest inspect "$image" >/dev/null
+if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+    docker buildx imagetools inspect --raw "$image" | python3 -c 'import json, sys; m = json.load(sys.stdin); assert m.get("schemaVersion") == 2 and m.get("layers")'
+fi
 FEISHU_CONFIG_FILE="$HOME/.feishu.json" python3 "$root/ictrek.app/scripts/record_image.py" \
     --sheet "$sheet" --component comfyui --repository "$repository" --tag "$tag"
