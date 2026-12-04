@@ -22,3 +22,5 @@ From the local checkout, sync source to a native build host; on that host run `d
 For the next upstream release merge its official tag, update `UPSTREAM_VERSION`, and rebuild all images. The release script increments `-vos.01`, `-vos.02`, etc. for the same upstream release and restarts at `-vos.01` when it changes.
 
 User and developer instructions are available in VOS under **ComfyUI → API Integration Guide** in Chinese and English.
+
+In **Compute**, choose a V-Scheduler node and deploy the worker. For primary NFS, compatible published image models register once the read-only mount can serve the verified files. For a node-managed Model Hub, enter `hf://owner/repo` or `ms://owner/repo` and select **Download on this node**. The deployment row shows progress and registrations. For copy mode, choose a ready primary repository. Registration follows checksum verification of the resumed copy. The workflow retains the selected placement. While the node changes weight source, new requests wait for a ready placement on that source.

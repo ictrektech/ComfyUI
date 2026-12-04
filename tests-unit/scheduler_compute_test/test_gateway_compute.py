@@ -85,6 +85,9 @@ async def control(request):
             "id": DEPLOYMENT, "state": "pending" if action == "start" else "stopping"}})
     if request.path.endswith("/transfers") and request.method == "POST":
         return web.json_response({"code": "OK", "data": {"transfer_id": "d" * 64}})
+    if request.path.endswith("/model-hub"):
+        return web.json_response({"code": "OK", "data": {
+            "state": "ready", "weight_transport": "nfs", "configured_transport": "nfs"}})
     if request.path.endswith("/complete"):
         return web.json_response({"code": "OK", "data": {"verified": True}})
     if request.path.endswith("/models") and request.method == "POST":

@@ -170,14 +170,30 @@ async def test_model_hub_reports_share_state():
         await worker.stop()
 
 
-async def test_transfer_without_shared_source_is_rejected():
+async def test_transfer_without_file_manifest_is_rejected():
     worker = await make_worker({})
     try:
         response = await worker.client.post("/scheduler/transfers", headers=AUTH,
                                             json={"model_id": "demo", "files": []})
-        assert response.status == 409
+        assert response.status == 422
     finally:
         await worker.stop()
+
+
+async def test_copy_resumes_and_projects_the_registered_file(tmp_path):
+    transfers = scheduler.Transfers(tmp_path / "transfers", SHARED)
+    data = b"verified model file"
+    manifest = {"model_id": "demo-model", "files": [{
+        "file_id": "checkpoint", "path": "demo.safetensors",
+        "runtime_path": "checkpoints/demo.safetensors", "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }]}
+    transfer = transfers.create(manifest)["transfer_id"]
+    assert transfers.write(transfer, "checkpoint", 0, data[:6]) == {"received_bytes": 6}
+    assert transfers.create(manifest)["files"][0]["received_bytes"] == 6
+    assert transfers.write(transfer, "checkpoint", 6, data[6:]) == {"received_bytes": len(data)}
+    assert transfers.complete(transfer)["verified"]
+    assert transfers.verified_links(transfer)[Path("checkpoints/demo.safetensors")].read_bytes() == data
 
 
 async def test_transfer_verifies_then_deletes():

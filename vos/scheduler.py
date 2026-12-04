@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
+from models import ALIASES, CATEGORIES, infer_category
 
 LOGGER = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ class Rejected(RuntimeError):
 
 
 class Transfers:
-    """Verify the model weights the read-only Model Hub share already provides."""
+    """Verify read-only Model Hub weights or resumable private copies."""
 
     def __init__(self, root, shared):
         self.root = Path(root)
@@ -139,10 +140,9 @@ class Transfers:
         return available
 
     def create(self, manifest):
-        if manifest.get("source") != "shared":
-            # shortcut: only the read-only Model Hub share is prepared here.
-            # Add chunked uploads when a node cannot mount app_model_hub_nfs.
-            raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
+        source = manifest.get("source", "copy")
+        if source not in {"shared", "copy"}:
+            raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
         model_id = manifest.get("model_id")
         if not MODEL_ID.fullmatch(str(model_id or "")):
             raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
@@ -150,13 +150,16 @@ class Transfers:
         if not isinstance(files, list) or not 1 <= len(files) <= 32:
             raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
         transfer_id = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-        receipt = {"transfer_id": transfer_id, "model_id": model_id, "source": "shared",
+        receipt_file = self._dir(transfer_id) / "receipt.json"
+        if receipt_file.is_file():
+            return self.read(transfer_id)
+        receipt = {"transfer_id": transfer_id, "model_id": model_id, "source": source,
                    "verified": False, "files": []}
         for row in files:
-            shared = self._shared_path(row)
+            location = self._shared_path(row) if source == "shared" else self._copied_path(transfer_id, row)
             receipt["files"].append({
                 "file_id": row["file_id"],
-                "received_bytes": shared.stat().st_size if shared.is_file() else 0,
+                "received_bytes": location.stat().st_size if location.is_file() else 0,
             })
         self._dir(transfer_id).mkdir(parents=True, exist_ok=True)
         (self._dir(transfer_id) / "manifest.json").write_text(json.dumps(manifest))
@@ -172,20 +175,91 @@ class Transfers:
             raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
         return path
 
+    def _copied_path(self, transfer_id, row):
+        relative = str(row.get("runtime_path") or "")
+        file_id = str(row.get("file_id") or "")
+        parts = relative.split("/")
+        if (not MODEL_ID.fullmatch(file_id) or len(parts) < 2 or
+            parts[0] not in CATEGORIES
+            or any(not part or part in {".", ".."} or "\\" in part for part in parts)
+            or parts[-1] != row.get("path") or Path(parts[-1]).suffix.lower() not in WEIGHTS):
+            raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
+        return self._dir(transfer_id) / "files" / file_id / parts[-1]
+
+    def verified_links(self, transfer_id):
+        manifest = self._record(transfer_id)
+        if not self.read(transfer_id)["verified"]:
+            raise web.HTTPConflict(reason="BACKEND_TRANSFER_CONFLICT")
+        if manifest.get("source") != "shared":
+            return {Path(row["runtime_path"]): self._copied_path(transfer_id, row) for row in manifest["files"]}
+        links = {}
+        for row in manifest["files"]:
+            parts = Path(row["shared_path"]).parts
+            if len(parts) < 6 or parts[0] != "export":
+                continue
+            relative = parts[6:] if parts[4] == "snapshots" else parts[5:]
+            if not relative:
+                continue
+            location = self._shared_path(row)
+            if not location.is_file() or location.stat().st_size != row["size_bytes"]:
+                raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
+            categories = [ALIASES.get(name, name) for name in relative[:-1]]
+            category = next((name for name in reversed(categories) if name in CATEGORIES), None)
+            if category is None and len(relative) == 1 and location.suffix in {".safetensors", ".sft"}:
+                category = infer_category(location)
+            if category:
+                links[Path(category, *parts[1:4], *relative)] = location
+        return links
+
     def read(self, transfer_id):
-        receipt = self._dir(transfer_id) / "receipt.json"
-        if not receipt.is_file():
+        file = self._dir(transfer_id) / "receipt.json"
+        if not file.is_file():
             raise web.HTTPNotFound(reason="BACKEND_TRANSFER_NOT_FOUND")
-        return json.loads(receipt.read_text())
+        receipt = json.loads(file.read_text())
+        if receipt["source"] == "copy":
+            for row, item in zip(self._record(transfer_id)["files"], receipt["files"], strict=True):
+                path = self._copied_path(transfer_id, row)
+                item["received_bytes"] = path.stat().st_size if path.is_file() else 0
+        return receipt
+
+    def write(self, transfer_id, file_id, offset, content):
+        manifest = self._record(transfer_id)
+        row = next((row for row in manifest["files"] if row["file_id"] == file_id), None)
+        if row is None or manifest.get("source", "copy") != "copy" or not content:
+            raise web.HTTPConflict(reason="BACKEND_TRANSFER_CONFLICT")
+        path = self._copied_path(transfer_id, row)
+        received = path.stat().st_size if path.is_file() else 0
+        if offset > received or offset + len(content) > row["size_bytes"]:
+            raise web.HTTPConflict(reason="BACKEND_TRANSFER_CONFLICT")
+        if offset < received:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                if offset + len(content) > received or stream.read(len(content)) != content:
+                    raise web.HTTPConflict(reason="BACKEND_TRANSFER_CONFLICT")
+            return {"received_bytes": received}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return {"received_bytes": offset + len(content)}
 
     def complete(self, transfer_id):
         manifest = self._record(transfer_id)
         receipt = self.read(transfer_id)
+        primary_verified = manifest.get("primary_verified") is True
+        shared = manifest.get("source") == "shared"
+        if primary_verified and (not shared or not os.statvfs(self.shared).f_flag & os.ST_RDONLY):
+            raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
         for row, entry in zip(manifest["files"], receipt["files"], strict=True):
-            path = self._shared_path(row)
+            path = self._shared_path(row) if shared else self._copied_path(transfer_id, row)
             if (not path.is_file() or path.stat().st_size != row["size_bytes"]
-                    or _sha256(path) != row["sha256"]):
+                    or (not primary_verified and _sha256(path) != row["sha256"])):
                 raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
+            if primary_verified:
+                with path.open("rb") as stream:
+                    if not stream.read(1):
+                        raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
             entry["received_bytes"] = row["size_bytes"]
         receipt["verified"] = True
         self._write(transfer_id, receipt)
@@ -212,9 +286,10 @@ class Transfers:
 class Executions:
     """Drive the local ComfyUI for one Scheduler attempt."""
 
-    def __init__(self, root, local):
+    def __init__(self, root, local, select_weights=None):
         self.root = Path(root)
         self.local = local
+        self.select_weights = select_weights
         self.tasks = {}
         self.pending = {}
         self.lock = asyncio.Lock()
@@ -260,13 +335,15 @@ class Executions:
                       "result": {}, "stopped": False, "cancel_requested": False}
             self._write(path, record)
             self.pending[attempt] = record
-            self.tasks[attempt] = asyncio.create_task(self._run(path, record, graph))
+            self.tasks[attempt] = asyncio.create_task(self._run(path, record, graph, body.get("transfer_id")))
             return record
 
-    async def _run(self, path, record, graph):
+    async def _run(self, path, record, graph, transfer_id):
         port = None
         prompt_id = None
         try:
+            if self.select_weights is not None:
+                await self.select_weights(transfer_id)
             port, workspace = await self.local()
             prompt_id = await self._submit(port, graph)
             record["prompt_id"] = prompt_id
@@ -413,7 +490,8 @@ def install(app, transfers, executions, models, token):
     router = app.router
 
     async def model_hub(_request):
-        return web.json_response({"state": "ready" if transfers.shared_ready() else "unavailable"})
+        return web.json_response({"state": "ready" if transfers.shared_ready() else "unavailable",
+                                  "primary_verification": True})
 
     async def capabilities(_request):
         available = await models()
@@ -435,6 +513,13 @@ def install(app, transfers, executions, models, token):
 
     async def complete_transfer(request):
         return web.json_response(transfers.complete(request.match_info["transfer_id"]))
+
+    async def write_transfer(request):
+        offset = request.query.get("offset", "")
+        if not offset.isdecimal() or len(offset) > 16:
+            raise web.HTTPUnprocessableEntity(reason="BACKEND_TRANSFER_INVALID")
+        return web.json_response(transfers.write(request.match_info["transfer_id"], request.match_info["file_id"],
+                                                 int(offset), await _body(request, MAX_CHUNK)))
 
     async def delete_model(request):
         return web.json_response(transfers.delete_model(request.match_info["model_id"]))
@@ -462,6 +547,7 @@ def install(app, transfers, executions, models, token):
         ("GET", "/scheduler/capabilities", capabilities),
         ("POST", "/scheduler/transfers", create_transfer),
         ("GET", "/scheduler/transfers/{transfer_id}", read_transfer),
+        ("PUT", "/scheduler/transfers/{transfer_id}/files/{file_id}", write_transfer),
         ("POST", "/scheduler/transfers/{transfer_id}/complete", complete_transfer),
         ("DELETE", "/scheduler/transfers/models/{model_id}", delete_model),
         ("POST", "/scheduler/executions/{attempt}/start", start),
@@ -518,7 +604,8 @@ class Client:
         deployments = await self.call(session, "GET", "backend-deployments")
         rows = []
         for deployment in deployments.get("items") or []:
-            if deployment.get("app_id") != app_id or deployment.get("state") != "running":
+            if (deployment.get("app_id") != app_id or deployment.get("state") != "running"
+                or deployment.get("weight_reconfiguring")):
                 continue
             if (deployment.get("config") or {}).get("application") != APPLICATION:
                 continue
@@ -559,6 +646,8 @@ class Client:
                 continue
             node = inventory.get((row.get("target_kind"), row.get("target_id"))) or {}
             rows.append({**row,
+                         "weight_policy": "local" if node.get("app_model_hub_local") else
+                         "nfs" if node.get("app_model_hub_nfs") else "copy",
                          "target_name": node.get("name") or node.get("hostname") or row.get("target_id")})
         return rows
 
@@ -577,16 +666,52 @@ class Client:
     async def remove(self, session, deployment_id):
         return await self.call(session, "DELETE", f"backend-deployments/{quote(deployment_id, safe='')}")
 
-    async def register(self, session, deployment_id, model_id, files):
+    async def register(self, session, deployment_id, model_id, files, copy_paths=None):
         path = f"backend-deployments/{quote(deployment_id, safe='')}"
-        manifest = {"model_id": model_id, "source": "shared", "files": files}
+        manifest = {"model_id": model_id, "files": files}
+        if copy_paths is None:
+            manifest["source"] = "shared"
         receipt = await self.call(session, "POST", f"{path}/transfers", json=manifest)
         transfer_id = receipt["transfer_id"]
-        verified = await self.call(session, "POST", f"{path}/transfers/{transfer_id}/complete")
+        if copy_paths is not None:
+            offsets = {row["file_id"]: row["received_bytes"] for row in receipt["files"]}
+            for row in files:
+                file_id = row["file_id"]
+                offset = offsets[file_id]
+                if not 0 <= offset <= row["size_bytes"]:
+                    raise RuntimeError("V-Scheduler returned an invalid resume offset")
+                with copy_paths[file_id].open("rb") as stream:
+                    stream.seek(offset)
+                    while offset < row["size_bytes"]:
+                        chunk = await asyncio.to_thread(stream.read, min(MAX_CHUNK, row["size_bytes"] - offset))
+                        if not chunk:
+                            raise RuntimeError("Model weight changed during transfer")
+                        reply = await self.call(session, "PUT", f"{path}/transfers/{transfer_id}/files/{file_id}",
+                                                params={"offset": offset}, data=chunk,
+                                                headers={"Content-Type": "application/octet-stream"})
+                        if reply.get("received_bytes") != offset + len(chunk):
+                            raise RuntimeError("V-Scheduler returned an invalid chunk receipt")
+                        offset += len(chunk)
+        verified = await self.call(session, "POST", f"{path}/transfers/{transfer_id}/complete",
+                                   timeout=aiohttp.ClientTimeout(total=325, connect=5))
         if verified.get("verified") is not True:
             raise RuntimeError("V-Scheduler did not verify the model weights")
         return await self.call(session, "POST", f"{path}/models",
                                json={"model_id": model_id, "transfer_id": transfer_id})
+
+    async def request_download(self, session, deployment_id, repository, files):
+        source, _ = repository.split("://", 1)
+        path = f"backend-deployments/{quote(deployment_id, safe='')}/model-hub"
+        registered = await self.call(session, "GET", f"{path}/models")
+        target = await self.call(session, "GET", f"{path}/model-hub/models")
+        existing = next((row for row in target.get("items", []) if row.get("model_id") == repository), {})
+        remaining = sorted(set(files) - set(existing.get("files") or []))
+        if not remaining:
+            return {"state": "ready", "registered": registered.get("items", [])}
+        task = await self.call(session, "POST", f"{path}/model-hub/downloads", json={
+            "source": source, "model_id": repository, "files": remaining,
+        })
+        return {"state": "downloading", **task}
 
     async def run(self, session, placement, graph, timeout):
         payload = {

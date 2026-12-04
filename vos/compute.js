@@ -42,6 +42,9 @@
     deploy: ['部署', 'Deploy'],
     remove: ['删除', 'Remove'],
     register: ['登记', 'Register'],
+    downloadOnNode: ['在此节点下载', 'Download on this node'],
+    nfsAutomatic: ['主节点完成校验后自动登记', 'Registers after primary verification'],
+    weightsSwitch: ['正在切换权重来源', 'Switching weight source'],
     refresh: ['刷新', 'Refresh'],
     failed: ['操作失败：', 'Failed: '],
     rejected: ['令牌被 V-Scheduler 拒绝。请确认服务凭据属于 com.ictrek.comfyui。', 'V-Scheduler rejected the token. Check that the credential belongs to com.ictrek.comfyui.'],
@@ -312,7 +315,7 @@
       for (const item of items) {
         const line = row(deploymentsBody)
         cell(line, item.target_name)
-        cell(line, item.last_error ? item.state + ' · ' + item.last_error : item.state)
+        cell(line, item.weight_reconfiguring ? t('weightsSwitch') : item.last_error ? item.state + ' · ' + item.last_error : item.state)
         cell(line, item.endpoint || '')
         const actions = cell(line, '')
         actions.className = 'actions'
@@ -326,15 +329,40 @@
         }
         if (item.state === 'running' || item.state === 'pending') change('stop', t('stop'))
         if (item.state === 'stopped' || item.state === 'failed') change('start', t('start'))
-        const model = modelPicker()
-        const register = document.createElement('button')
-        register.type = 'button'
-        register.textContent = t('register')
-        register.disabled = !model.value
-        model.onchange = () => { register.disabled = !model.value }
-        register.onclick = () => run(() => call('POST', 'compute/models',
-          { deployment_id: item.id, model_id: model.value }))
-        actions.append(model, register)
+        if (item.state === 'running' && !item.weight_reconfiguring) {
+          if (item.weight_policy === 'nfs') {
+            const info = document.createElement('span')
+            info.textContent = t('nfsAutomatic')
+            actions.append(info)
+          } else {
+            const local = item.weight_policy === 'local'
+            const model = local ? document.createElement('input') : modelPicker()
+            if (local) {
+              model.placeholder = 'hf://owner/repo'
+              model.setAttribute('aria-label', t('model'))
+            }
+            const register = document.createElement('button')
+            register.type = 'button'
+            register.textContent = t(local ? 'downloadOnNode' : 'register')
+            register.disabled = !model.value
+            model.oninput = () => { register.disabled = !model.value.trim() }
+            register.onclick = () => run(() => call('POST', 'compute/models',
+              { deployment_id: item.id, model_id: model.value.trim() }))
+            actions.append(model, register)
+          }
+          for (const id of item.registered_models || []) {
+            const model = document.createElement('span')
+            model.textContent = id
+            actions.append(model)
+          }
+          for (const job of item.downloads || []) {
+            const progress = document.createElement('span')
+            progress.textContent = [job.model_id, job.phase,
+              job.bytes_total > 0 ? Math.floor(100 * (job.bytes_received || 0) / job.bytes_total) + '%' : '',
+              job.error_code || ''].filter(Boolean).join(' · ')
+            actions.append(progress)
+          }
+        }
         const remove = document.createElement('button')
         remove.type = 'button'
         remove.className = 'danger'

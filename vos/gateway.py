@@ -159,6 +159,9 @@ class Gateway:
         os.chmod(DATA / "accounts.sqlite", 0o600)
         self.db.execute("CREATE TABLE IF NOT EXISTS accounts (uid INTEGER PRIMARY KEY, subject TEXT UNIQUE)")
         self.downloads = Downloads(self.db, HUB, SHARED, PROJECTION)
+        self.copied_model_links = {}
+        self.weight_preparations = {}
+        self.weight_jobs = {}
 
     async def verify(self, token):
         if not re.fullmatch(r"[A-Za-z0-9_.~+/=-]{1,16384}", token):
@@ -490,7 +493,11 @@ class Gateway:
                                          cookie_jar=aiohttp.DummyCookieJar()) as self.http:
             async def maintain():
                 while True:
-                    await self.downloads.refresh(self.http)
+                    if WORKER:
+                        await asyncio.to_thread(refresh_worker_weights, self.copied_model_links)
+                    else:
+                        await self.downloads.refresh(self.http)
+                        await reconcile_compute_models(self)
                     async with self.lock:
                         for subject, worker in list(self.workers.items()):
                             if worker.pinned:
@@ -506,6 +513,9 @@ class Gateway:
             yield
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            for job in self.weight_jobs.values():
+                job.cancel()
+            await asyncio.gather(*self.weight_jobs.values(), return_exceptions=True)
             await asyncio.gather(*(self.stop(worker) for worker in self.workers.values()))
             self.db.close()
 
@@ -588,10 +598,33 @@ async def ready_models(session):
     return [row for row in models if isinstance(row, dict) and row.get("model_id")]
 
 
-async def model_manifest(session, hub_id):
+def refresh_worker_weights(copied):
+    try:
+        registry_path = SHARED / "registry" / "models.json"
+        if registry_path.is_file():
+            registry = json.loads(registry_path.read_text())
+        else:
+            registry = {f"{source}://{folder.parent.parent.name}/{folder.parent.name}":
+                        {"source": source, "status": "ready"}
+                        for source in ("hf", "ms") for folder in (SHARED / "export" / source).glob("*/*/current")}
+        rows = []
+        for repo, row in registry.items():
+            if row.get("source") not in {"hf", "ms"}:
+                continue
+            if not isinstance(repo, str) or not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", repo):
+                continue
+            source, name = repo.split("://", 1)
+            rows.append({**row, "access_path": f"/data/export/{source}/{name}/current"})
+        models.sync_links(PROJECTION, {**models.catalog_links(rows, SHARED), **copied})
+    except (OSError, ValueError, AttributeError):
+        logging.getLogger(__name__).debug("Shared ComfyUI model index is unavailable")
+
+
+async def model_manifest(session, hub_id, *, entry=None, files=None):
     """Scheduler weight manifest for one ready Model Hub model."""
-    models = await ready_models(session)
-    entry = next((row for row in models if row.get("model_id") == hub_id), None)
+    if entry is None:
+        rows = await ready_models(session)
+        entry = next((row for row in rows if row.get("model_id") == hub_id), None)
     if entry is None:
         raise web.HTTPNotFound(reason="model is not ready on the model hub")
     source = hub_id.split("://", 1)[0]
@@ -601,19 +634,136 @@ async def model_manifest(session, hub_id):
         response.raise_for_status()
         metadata = await response.json()
     base = shared_relative(entry)
-    files = []
+    selected = []
     for row in metadata.get("files") or []:
         path = str(row.get("path") or "")
-        if Path(path).suffix.lower() not in scheduler.WEIGHTS:
+        digest = str(row.get("sha256") or "").lower()
+        if (Path(path).suffix.lower() not in scheduler.WEIGHTS or (files is not None and path not in files)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(row.get("size"), int)):
             continue
-        files.append({"file_id": f"file_{len(files)}", "path": Path(path).name,
-                      "size_bytes": row["size"], "sha256": str(row["sha256"]).lower(),
+        selected.append({"file_id": f"file_{len(selected)}", "path": Path(path).name,
+                      "size_bytes": row["size"], "sha256": digest,
                       "shared_path": f"{base}/{path}"})
-        if len(files) == 32:
+        if len(selected) == 32:
             break
-    if not files:
+    if not selected:
         raise web.HTTPUnprocessableEntity(reason="model has no weight files")
-    return scheduler.model_identifier(entry), files
+    return scheduler.model_identifier(entry), selected
+
+
+async def compatible_primary_models(gateway, session):
+    entries = await ready_models(session)
+    aliases = gateway.db.execute("SELECT * FROM model_aliases").fetchall()
+    links = await asyncio.to_thread(models.catalog_links, entries, SHARED, aliases)
+    visible = set(links.values())
+    result = {}
+    for entry in entries:
+        try:
+            root = (SHARED / shared_relative(entry)).resolve(strict=True)
+        except (OSError, web.HTTPException):
+            continue
+        files = {file.relative_to(root).as_posix() for file in visible if file.is_file() and file.is_relative_to(root)}
+        if files:
+            result[entry["model_id"]] = (entry, files)
+    return result
+
+
+async def copy_manifest(gateway, session, repository):
+    entries = await ready_models(session)
+    entry = next((row for row in entries if row.get("model_id") == repository), None)
+    if entry is None:
+        raise web.HTTPNotFound(reason="model is not ready on the primary Model Hub")
+    root = (SHARED / shared_relative(entry)).resolve(strict=True)
+    aliases = gateway.db.execute("SELECT * FROM model_aliases").fetchall()
+    links = await asyncio.to_thread(models.catalog_links, [entry], SHARED, aliases)
+    weights = [(relative, file) for relative, file in sorted(links.items()) if file.is_file() and file.is_relative_to(root)]
+    if not 1 <= len(weights) <= 32:
+        raise web.HTTPUnprocessableEntity(reason="select a repository with one to 32 native weight paths")
+    files, paths = [], {}
+    for index, (relative, file) in enumerate(weights):
+        file_id = f"file_{index}"
+        files.append({"file_id": file_id, "path": relative.name, "runtime_path": str(relative),
+                       "size_bytes": file.stat().st_size, "sha256": await asyncio.to_thread(scheduler._sha256, file)})
+        paths[file_id] = file
+    return scheduler.model_identifier(entry), files, paths
+
+
+async def prepare_copy(gateway, client, deployment, repository, record):
+    try:
+        async with client.session() as session:
+            model_id, files, paths = await copy_manifest(gateway, gateway.http, repository)
+            await client.register(session, deployment, model_id, files, paths)
+        record["phase"] = "READY"
+    except (scheduler.Rejected, web.HTTPException, aiohttp.ClientError, TimeoutError, RuntimeError, OSError, ValueError) as error:
+        record.update(phase="FAILED", error_code=getattr(error, "code", "MODEL_COPY_FAILED"))
+    finally:
+        gateway.weight_jobs.pop(deployment, None)
+
+
+def compatible_repository_files(metadata):
+    choices = set()
+    for row in metadata.get("files", []):
+        path = Path(str(row.get("path") or ""))
+        if path.is_absolute() or ".." in path.parts or path.suffix.lower() not in scheduler.WEIGHTS:
+            continue
+        if len(path.parts) == 1 and path.suffix.lower() in {".safetensors", ".sft"} or any(
+            models.ALIASES.get(part, part) in models.CATEGORIES for part in path.parts[:-1]
+        ):
+            choices.add(path.as_posix())
+    return choices
+
+
+async def reconcile_compute_models(gateway):
+    if not credential_status()["configured"]:
+        return
+    client = scheduler_client()
+    try:
+        async with client.session() as session:
+            deployed = await client.deployments(session, APP)
+            targets = [row for row in deployed if row["state"] == "running" and row.get("endpoint")
+                       and not row.get("weight_reconfiguring") and row.get("weight_policy") in {"local", "nfs"}]
+            if not targets:
+                return
+            candidates = await compatible_primary_models(gateway, gateway.http)
+            for row in targets:
+                path = f"backend-deployments/{row['id']}"
+                try:
+                    registered = await client.call(session, "GET", f"{path}/models")
+                    hub = await client.call(session, "GET", f"{path}/model-hub")
+                    mode = row["weight_policy"]
+                    if hub.get("state") != "ready" or hub.get("weight_transport") != mode:
+                        continue
+                    remote = await client.call(session, "GET", f"{path}/model-hub/models") if mode == "local" else {}
+                    installed = {item["model_id"]: item for item in remote.get("items", [])}
+                    ready = {item["model_id"] for item in registered.get("items", [])}
+                    for repo in set(candidates) | set(installed):
+                        if not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", repo):
+                            continue
+                        source, repo_name = repo.split("://", 1)
+                        if repo in candidates:
+                            entry, files = candidates[repo]
+                        elif mode == "local":
+                            entry = {"model_id": repo, "access_path": f"/data/export/{source}/{repo_name}/current"}
+                            selected = installed[repo].get("files") or []
+                            files = compatible_repository_files({"files": [{"path": file} for file in selected]})
+                            if not files:
+                                continue
+                        else:
+                            continue
+                        if scheduler.model_identifier(entry) in ready:
+                            continue
+                        if mode == "local" and not files.issubset(set(installed.get(repo, {}).get("files") or [])):
+                            continue
+                        try:
+                            model_id, manifest = await model_manifest(gateway.http, repo, entry=entry, files=files)
+                            await client.register(session, row["id"], model_id, manifest)
+                        except (scheduler.Rejected, web.HTTPException, aiohttp.ClientError, TimeoutError, KeyError):
+                            continue
+                        break
+                except (scheduler.Rejected, aiohttp.ClientError, TimeoutError):
+                    continue
+    except (scheduler.Rejected, aiohttp.ClientError, TimeoutError, OSError, ValueError):
+        logging.getLogger(__name__).debug("Unable to reconcile ComfyUI compute models")
 
 
 def add_compute(app, gateway):
@@ -628,7 +778,11 @@ def add_compute(app, gateway):
         async def models():
             return transfers.models()
 
-        scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local),
+        async def select_weights(transfer_id):
+            gateway.copied_model_links = transfers.verified_links(transfer_id)
+            await asyncio.to_thread(refresh_worker_weights, gateway.copied_model_links)
+
+        scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local, select_weights),
                           models, os.environ.get(scheduler.CHANNEL_ENV, ""))
         return
 
@@ -702,8 +856,22 @@ def add_compute(app, gateway):
         await require_admin(request)
 
         async def action(client, session):
-            return {"nodes": await client.nodes(session, APP),
-                    "deployments": await client.deployments(session, APP)}
+            nodes, deployments = await asyncio.gather(client.nodes(session, APP), client.deployments(session, APP))
+            for row in deployments:
+                if row["id"] in gateway.weight_preparations:
+                    row["downloads"] = [gateway.weight_preparations[row["id"]]]
+                if row.get("state") != "running" or row.get("weight_reconfiguring"):
+                    continue
+                deployment = f"backend-deployments/{row['id']}"
+                try:
+                    result = await client.call(session, "GET", f"{deployment}/models")
+                    row["registered_models"] = [model["model_id"] for model in result.get("items", [])]
+                    if row.get("weight_policy") == "local":
+                        tasks = await client.call(session, "GET", f"{deployment}/model-hub/downloads")
+                        row["downloads"] = tasks.get("items", [])
+                except (scheduler.Rejected, ValueError):
+                    continue
+            return {"nodes": nodes, "deployments": deployments}
 
         return await forwarded(action)
 
@@ -753,6 +921,30 @@ def add_compute(app, gateway):
         if not re.fullmatch(r"[0-9a-f]{32}", deployment) or not hub_id:
             raise web.HTTPBadRequest(reason="deployment_id and model_id are required")
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as hub:
+            client = scheduler_client()
+            async with client.session() as session:
+                try:
+                    policy = await client.call(session, "GET", f"backend-deployments/{deployment}/model-hub")
+                    if policy.get("configured_transport") == "local":
+                        if not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", hub_id):
+                            raise web.HTTPBadRequest(reason="Use a Model Hub repository in the form hf://owner/repo or ms://owner/repo")
+                        metadata = await gateway.downloads.catalog(hub, hub_id)
+                        selected = compatible_repository_files(metadata)
+                        if not selected:
+                            raise web.HTTPUnprocessableEntity(reason="No compatible ComfyUI weight files in this repository")
+                        result = await client.request_download(session, deployment, hub_id, selected)
+                        return web.json_response(result, status=202)
+                    if policy.get("configured_transport") in {"ssh", "copy"}:
+                        if deployment in gateway.weight_jobs:
+                            return web.json_response({"code": "BACKEND_TRANSFER_BUSY"}, status=409)
+                        record = {"model_id": hub_id, "phase": "COPYING"}
+                        gateway.weight_preparations[deployment] = record
+                        gateway.weight_jobs[deployment] = asyncio.create_task(
+                            prepare_copy(gateway, client, deployment, hub_id, record)
+                        )
+                        return web.json_response(record, status=202)
+                except scheduler.Rejected as error:
+                    return web.json_response({"code": error.code}, status=error.status)
             model_id, files = await model_manifest(hub, hub_id)
         return await forwarded(
             lambda client, session: client.register(session, deployment, model_id, files))
