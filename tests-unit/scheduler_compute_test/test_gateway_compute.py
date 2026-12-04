@@ -85,23 +85,13 @@ async def control(request):
             "id": DEPLOYMENT, "state": "pending" if action == "start" else "stopping"}})
     if request.path.endswith("/transfers") and request.method == "POST":
         return web.json_response({"code": "OK", "data": {"transfer_id": "d" * 64}})
-    if request.path.endswith("/model-hub"):
-        mode = "local" if state == "node_local" else "nfs"
-        return web.json_response({"code": "OK", "data": {
-            "state": "ready", "weight_transport": mode, "configured_transport": mode}})
-    if request.method == "GET" and request.path in {
-        f"/backend-deployments/{DEPLOYMENT}/models",
-        f"/backend-deployments/{DEPLOYMENT}/model-hub/models",
-    }:
-        return web.json_response({"code": "OK", "data": {"items": []}})
-    if request.path == f"/backend-deployments/{DEPLOYMENT}/model-hub/downloads" and request.method == "POST":
-        return web.json_response({"code": "OK", "data": {"task_id": "download-1"}})
+    if request.method == "GET" and request.path == f"/backend-deployments/{DEPLOYMENT}/models":
+        return web.json_response({"code": "OK", "data": {"items": [{"model_id": "hf-org-demo"}]}})
+    if request.path == f"/backend-deployments/{DEPLOYMENT}/model-hub/downloads":
+        return web.json_response({"code": "OK", "data": {"items": [
+            {"model_id": "hf://Org/demo", "phase": "READY", "bytes_total": 10, "bytes_received": 5}]}})
     if request.path.endswith("/complete"):
         return web.json_response({"code": "OK", "data": {"verified": True}})
-    if request.path.endswith("/models") and request.method == "POST":
-        if state == "not_ready":
-            return web.json_response({"code": "BACKEND_EXECUTOR_TARGET_NOT_READY"}, status=409)
-        return web.json_response({"code": "OK", "data": {"executor_id": "exec-1", "node_id": "node-1"}})
     raise web.HTTPNotFound()
 
 
@@ -233,6 +223,18 @@ async def test_nodes_only_lists_targets_with_a_published_image():
         assert body["nodes"][0]["image"] == "registry/comfyui:amd"
         assert [row["id"] for row in body["deployments"]] == [DEPLOYMENT]
         assert body["deployments"][0]["target_name"] == "gpu"
+        # The panel reports what the node registered; it never registers a model itself.
+        assert body["deployments"][0]["registered_models"] == ["hf-org-demo"]
+    finally:
+        await close(setup)
+
+
+async def test_the_panel_has_no_model_registration_route():
+    setup = await build()
+    try:
+        assert (await call(setup, "get", "/models"))[0] == 404
+        assert (await call(setup, "post", "/models",
+                           {"deployment_id": DEPLOYMENT, "model_id": "hf://Org/demo"}))[0] == 404
     finally:
         await close(setup)
 
@@ -276,40 +278,6 @@ async def test_remove_rejects_a_malformed_deployment_id():
         await close(setup)
 
 
-async def test_register_passes_the_scheduler_business_code_through():
-    setup = await build()
-    try:
-        CONTROL["state"] = "not_ready"
-        status, body = await call(setup, "post", "/models",
-                                  {"deployment_id": DEPLOYMENT, "model_id": "hf://Org/demo"})
-        assert status == 409
-        assert body["code"] == "BACKEND_EXECUTOR_TARGET_NOT_READY"
-    finally:
-        await close(setup)
-
-
-async def test_downloads_model_into_selected_node_model_hub():
-    setup = await build()
-    try:
-        CONTROL["state"] = "node_local"
-        status, body = await call(setup, "post", "/models",
-                                  {"deployment_id": DEPLOYMENT, "model_id": "hf://Org/demo"})
-        assert status == 202
-        assert body == {"state": "downloading", "task_id": "download-1"}
-        path = f"/backend-deployments/{DEPLOYMENT}"
-        requests = [(method, route, json.loads(body) if body else None)
-                    for method, route, body in CONTROL["requests"] if route.startswith(path)]
-        assert requests == [
-            ("GET", f"{path}/model-hub", None),
-            ("GET", f"{path}/models", None),
-            ("GET", f"{path}/model-hub/models", None),
-            ("POST", f"{path}/model-hub/downloads",
-             {"source": "hf", "model_id": "hf://Org/demo", "files": ["model.safetensors"]}),
-        ]
-    finally:
-        await close(setup)
-
-
 async def test_start_and_stop_are_forwarded_as_post_actions():
     setup = await build()
     try:
@@ -340,35 +308,6 @@ async def test_stop_passes_the_scheduler_business_code_through():
         status, body = await call(setup, "post", f"/deployments/{DEPLOYMENT}/stop")
         assert status == 409
         assert body["code"] == "BACKEND_TASKS_ACTIVE"
-    finally:
-        await close(setup)
-
-
-async def test_model_list_comes_from_the_ready_hub_catalog():
-    setup = await build()
-    try:
-        status, body = await call(setup, "get", "/models")
-        assert status == 200
-        assert body["models"] == ["hf://Org/demo"]
-    finally:
-        await close(setup)
-
-
-async def test_model_list_reports_an_unreachable_hub():
-    setup = await build()
-    try:
-        gateway.HUB = "http://127.0.0.1:1"
-        status, body = await call(setup, "get", "/models")
-        assert status == 502
-        assert body["code"] == "MODEL_HUB_UNREACHABLE"
-    finally:
-        await close(setup)
-
-
-async def test_register_requires_both_identifiers():
-    setup = await build()
-    try:
-        assert (await call(setup, "post", "/models", {"deployment_id": "", "model_id": "x"}))[0] == 400
     finally:
         await close(setup)
 

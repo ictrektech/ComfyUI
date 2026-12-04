@@ -705,52 +705,17 @@ class Client:
     async def remove(self, session, deployment_id):
         return await self.call(session, "DELETE", f"backend-deployments/{quote(deployment_id, safe='')}")
 
-    async def register(self, session, deployment_id, model_id, files, copy_paths=None):
+    async def register(self, session, deployment_id, model_id, files):
         path = f"backend-deployments/{quote(deployment_id, safe='')}"
-        manifest = {"model_id": model_id, "files": files}
-        if copy_paths is None:
-            manifest["source"] = "shared"
+        manifest = {"model_id": model_id, "source": "shared", "files": files}
         receipt = await self.call(session, "POST", f"{path}/transfers", json=manifest)
         transfer_id = receipt["transfer_id"]
-        if copy_paths is not None:
-            offsets = {row["file_id"]: row["received_bytes"] for row in receipt["files"]}
-            for row in files:
-                file_id = row["file_id"]
-                offset = offsets[file_id]
-                if not 0 <= offset <= row["size_bytes"]:
-                    raise RuntimeError("V-Scheduler returned an invalid resume offset")
-                with copy_paths[file_id].open("rb") as stream:
-                    stream.seek(offset)
-                    while offset < row["size_bytes"]:
-                        chunk = await asyncio.to_thread(stream.read, min(MAX_CHUNK, row["size_bytes"] - offset))
-                        if not chunk:
-                            raise RuntimeError("Model weight changed during transfer")
-                        reply = await self.call(session, "PUT", f"{path}/transfers/{transfer_id}/files/{file_id}",
-                                                params={"offset": offset}, data=chunk,
-                                                headers={"Content-Type": "application/octet-stream"})
-                        if reply.get("received_bytes") != offset + len(chunk):
-                            raise RuntimeError("V-Scheduler returned an invalid chunk receipt")
-                        offset += len(chunk)
         verified = await self.call(session, "POST", f"{path}/transfers/{transfer_id}/complete",
                                    timeout=aiohttp.ClientTimeout(total=325, connect=5))
         if verified.get("verified") is not True:
             raise RuntimeError("V-Scheduler did not verify the model weights")
         return await self.call(session, "POST", f"{path}/models",
                                json={"model_id": model_id, "transfer_id": transfer_id})
-
-    async def request_download(self, session, deployment_id, repository, files):
-        source, _ = repository.split("://", 1)
-        path = f"backend-deployments/{quote(deployment_id, safe='')}"
-        registered = await self.call(session, "GET", f"{path}/models")
-        target = await self.call(session, "GET", f"{path}/model-hub/models")
-        existing = next((row for row in target.get("items", []) if row.get("model_id") == repository), {})
-        remaining = sorted(set(files) - set(existing.get("files") or []))
-        if not remaining:
-            return {"state": "ready", "registered": registered.get("items", [])}
-        task = await self.call(session, "POST", f"{path}/model-hub/downloads", json={
-            "source": source, "model_id": repository, "files": remaining,
-        })
-        return {"state": "downloading", **task}
 
     async def run(self, session, placement, graph, timeout):
         payload = {

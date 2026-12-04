@@ -160,8 +160,6 @@ class Gateway:
         self.db.execute("CREATE TABLE IF NOT EXISTS accounts (uid INTEGER PRIMARY KEY, subject TEXT UNIQUE)")
         self.downloads = Downloads(self.db, HUB, SHARED, PROJECTION)
         self.copied_model_links = {}
-        self.weight_preparations = {}
-        self.weight_jobs = {}
 
     async def verify(self, token):
         if not re.fullmatch(r"[A-Za-z0-9_.~+/=-]{1,16384}", token):
@@ -513,9 +511,6 @@ class Gateway:
             yield
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            for job in self.weight_jobs.values():
-                job.cancel()
-            await asyncio.gather(*self.weight_jobs.values(), return_exceptions=True)
             await asyncio.gather(*(self.stop(worker) for worker in self.workers.values()))
             self.db.close()
 
@@ -698,38 +693,6 @@ async def compatible_primary_models(gateway, session):
     return result
 
 
-async def copy_manifest(gateway, session, repository):
-    entries = await ready_models(session)
-    entry = next((row for row in entries if row.get("model_id") == repository), None)
-    if entry is None:
-        raise web.HTTPNotFound(reason="model is not ready on the primary Model Hub")
-    root = (SHARED / shared_relative(entry)).resolve(strict=True)
-    aliases = gateway.db.execute("SELECT * FROM model_aliases").fetchall()
-    links = await asyncio.to_thread(models.catalog_links, [entry], SHARED, aliases)
-    weights = [(relative, file) for relative, file in sorted(links.items()) if file.is_file() and file.is_relative_to(root)]
-    if not 1 <= len(weights) <= 32:
-        raise web.HTTPUnprocessableEntity(reason="select a repository with one to 32 native weight paths")
-    files, paths = [], {}
-    for index, (relative, file) in enumerate(weights):
-        file_id = f"file_{index}"
-        files.append({"file_id": file_id, "path": relative.name, "runtime_path": str(relative),
-                       "size_bytes": file.stat().st_size, "sha256": await asyncio.to_thread(scheduler._sha256, file)})
-        paths[file_id] = file
-    return scheduler.model_identifier(entry), files, paths
-
-
-async def prepare_copy(gateway, client, deployment, repository, record):
-    try:
-        async with client.session() as session:
-            model_id, files, paths = await copy_manifest(gateway, gateway.http, repository)
-            await client.register(session, deployment, model_id, files, paths)
-        record["phase"] = "READY"
-    except (scheduler.Rejected, web.HTTPException, aiohttp.ClientError, TimeoutError, RuntimeError, OSError, ValueError) as error:
-        record.update(phase="FAILED", error_code=getattr(error, "code", "MODEL_COPY_FAILED"))
-    finally:
-        gateway.weight_jobs.pop(deployment, None)
-
-
 def compatible_repository_files(metadata):
     choices = set()
     for row in metadata.get("files", []):
@@ -892,8 +855,6 @@ def add_compute(app, gateway):
         async def action(client, session):
             nodes, deployments = await asyncio.gather(client.nodes(session, APP), client.deployments(session, APP))
             for row in deployments:
-                if row["id"] in gateway.weight_preparations:
-                    row["downloads"] = [gateway.weight_preparations[row["id"]]]
                 if row.get("state") != "running" or row.get("weight_reconfiguring"):
                     continue
                 deployment = f"backend-deployments/{row['id']}"
@@ -938,51 +899,6 @@ def add_compute(app, gateway):
             raise web.HTTPBadRequest(reason="invalid deployment id")
         return await forwarded(lambda client, session: client.remove(session, deployment))
 
-    async def compute_models(request):
-        await require_admin(request)
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as hub:
-                models = await ready_models(hub)
-        except (aiohttp.ClientError, TimeoutError):
-            return web.json_response({"code": "MODEL_HUB_UNREACHABLE"}, status=502)
-        return web.json_response({"models": sorted(str(row["model_id"]) for row in models)})
-
-    async def compute_register(request):
-        await require_admin(request)
-        body = await request.json()
-        deployment = str(body.get("deployment_id") or "")
-        hub_id = str(body.get("model_id") or "")
-        if not re.fullmatch(r"[0-9a-f]{32}", deployment) or not hub_id:
-            raise web.HTTPBadRequest(reason="deployment_id and model_id are required")
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as hub:
-            client = scheduler_client()
-            async with client.session() as session:
-                try:
-                    policy = await client.call(session, "GET", f"backend-deployments/{deployment}/model-hub")
-                    if policy.get("configured_transport") == "local":
-                        if not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", hub_id):
-                            raise web.HTTPBadRequest(reason="Use a Model Hub repository in the form hf://owner/repo or ms://owner/repo")
-                        metadata = await gateway.downloads.catalog(hub, hub_id)
-                        selected = compatible_repository_files(metadata)
-                        if not selected:
-                            raise web.HTTPUnprocessableEntity(reason="No compatible ComfyUI weight files in this repository")
-                        result = await client.request_download(session, deployment, hub_id, selected)
-                        return web.json_response(result, status=202)
-                    if policy.get("configured_transport") in {"ssh", "copy"}:
-                        if deployment in gateway.weight_jobs:
-                            return web.json_response({"code": "BACKEND_TRANSFER_BUSY"}, status=409)
-                        record = {"model_id": hub_id, "phase": "COPYING"}
-                        gateway.weight_preparations[deployment] = record
-                        gateway.weight_jobs[deployment] = asyncio.create_task(
-                            prepare_copy(gateway, client, deployment, hub_id, record)
-                        )
-                        return web.json_response(record, status=202)
-                except scheduler.Rejected as error:
-                    return web.json_response({"code": error.code}, status=error.status)
-            model_id, files = await model_manifest(hub, hub_id)
-        return await forwarded(
-            lambda client, session: client.register(session, deployment, model_id, files))
-
     app.router.add_get(BASE + "compute/placements", placements)
     app.router.add_post(BASE + "compute/jobs", run_job)
     app.router.add_get(BASE + "compute.js", static("compute.js"))
@@ -993,8 +909,6 @@ def add_compute(app, gateway):
     app.router.add_post(BASE + "compute/deployments", compute_deploy)
     app.router.add_delete(BASE + "compute/deployments/{deployment}", compute_remove)
     app.router.add_post(BASE + "compute/deployments/{deployment}/{action}", compute_change)
-    app.router.add_get(BASE + "compute/models", compute_models)
-    app.router.add_post(BASE + "compute/models", compute_register)
 
 
 if __name__ == "__main__":

@@ -35,15 +35,9 @@
     start: ['启动', 'Start'],
     stop: ['停止', 'Stop'],
     state: ['状态', 'State'],
-    model: ['模型', 'Model'],
-    chooseModel: ['选择模型…', 'Choose a model…'],
-    noModels: ['Model Hub 没有已就绪的模型', 'No ready model in Model Hub'],
-    modelHubUnreachable: ['无法读取 Model Hub 的模型列表。', 'Cannot read the Model Hub model list.'],
     deploy: ['部署', 'Deploy'],
     remove: ['删除', 'Remove'],
-    register: ['登记', 'Register'],
-    downloadOnNode: ['在此节点下载', 'Download on this node'],
-    nfsAutomatic: ['主节点完成校验后自动登记', 'Registers after primary verification'],
+    weightsAutomatic: ['模型由节点自动登记', 'The node registers its models automatically'],
     weightsSwitch: ['正在切换权重来源', 'Switching weight source'],
     refresh: ['刷新', 'Refresh'],
     failed: ['操作失败：', 'Failed: '],
@@ -82,8 +76,7 @@
     BACKEND_CLEANUP_FAILED: 'cleanupFailed',
     BACKEND_WEIGHT_CLEANUP_FAILED: 'cleanupFailed',
     BACKEND_MODEL_BINDING_CONFLICT: 'bindingConflict',
-    COMPUTE_MODEL_NOT_REGISTERED: 'modelNotRegistered',
-    MODEL_HUB_UNREACHABLE: 'modelHubUnreachable'
+    COMPUTE_MODEL_NOT_REGISTERED: 'modelNotRegistered'
   }
   const explain = (code, fallback = '') =>
     codes[code] ? t(codes[code]) : (code ? t('failed') + code : fallback)
@@ -257,7 +250,6 @@
     panel.append(status, error, connection.box, workers.box, deployments.box)
 
     const run = (action) => action().then(load).catch((exc) => { error.textContent = exc.message })
-    let readyModels = []
 
     function showCredential(state) {
       const when = state.saved_at ? new Date(state.saved_at * 1000).toLocaleString() : ''
@@ -293,18 +285,6 @@
       }
     }
 
-    function modelPicker() {
-      const select = document.createElement('select')
-      if (!readyModels.length) {
-        select.add(new Option(t('noModels'), ''))
-        select.disabled = true
-        return select
-      }
-      select.add(new Option(t('chooseModel'), ''))
-      for (const id of readyModels) select.add(new Option(id, id))
-      return select
-    }
-
     function drawDeployments(items) {
       deploymentsBody.replaceChildren()
       deployments.label.nodeValue = `${t('deployments')} (${items.length})`
@@ -330,26 +310,9 @@
         if (item.state === 'running' || item.state === 'pending') change('stop', t('stop'))
         if (item.state === 'stopped' || item.state === 'failed') change('start', t('start'))
         if (item.state === 'running' && !item.weight_reconfiguring) {
-          if (item.weight_policy === 'nfs') {
-            const info = document.createElement('span')
-            info.textContent = t('nfsAutomatic')
-            actions.append(info)
-          } else {
-            const local = item.weight_policy === 'local'
-            const model = local ? document.createElement('input') : modelPicker()
-            if (local) {
-              model.placeholder = 'hf://owner/repo'
-              model.setAttribute('aria-label', t('model'))
-            }
-            const register = document.createElement('button')
-            register.type = 'button'
-            register.textContent = t(local ? 'downloadOnNode' : 'register')
-            register.disabled = !model.value
-            model.oninput = () => { register.disabled = !model.value.trim() }
-            register.onclick = () => run(() => call('POST', 'compute/models',
-              { deployment_id: item.id, model_id: model.value.trim() }))
-            actions.append(model, register)
-          }
+          const info = document.createElement('span')
+          info.textContent = t('weightsAutomatic')
+          actions.append(info)
           for (const id of item.registered_models || []) {
             const model = document.createElement('span')
             model.textContent = id
@@ -376,13 +339,6 @@
     }
 
     async function loadRows() {
-      // A missing model list must not hide the nodes and deployments.
-      try {
-        readyModels = (await call('GET', 'compute/models')).models
-      } catch (exc) {
-        readyModels = []
-        error.textContent = exc.message
-      }
       const data = await call('GET', 'compute/nodes')
       drawNodes(data.nodes || [])
       drawDeployments(data.deployments || [])
