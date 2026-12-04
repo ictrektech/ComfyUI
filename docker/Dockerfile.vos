@@ -54,5 +54,7 @@ RUN mkdir -p vos/vendor/ComfyUI-GGUF \
     && rm /tmp/comfyui-gguf.tar.gz \
     && PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL= python3 -m pip install --no-cache-dir \
         --index-url https://pypi.org/simple gguf==0.19.0
+ARG COMFYUI_DEVICE=cpu
+ENV COMFYUI_DEVICE=${COMFYUI_DEVICE}
 EXPOSE 8188
 ENTRYPOINT ["python3", "vos/gateway.py"]

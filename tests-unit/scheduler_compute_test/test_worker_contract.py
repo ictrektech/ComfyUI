@@ -249,16 +249,31 @@ async def test_execution_runs_and_serves_output():
             json={"task_id": "t1", "fence": 1, "model_id": "demo-model",
                   "parameters": GRAPH})).json()
         assert started["status"] == "running"
+        assert started["progress"] == {"percent": 0.0}
         await asyncio.sleep(1.4)
         state = await (await worker.client.post(
             f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
         assert state["status"] == "succeeded"
         assert state["stopped"] is True
+        assert state["progress"] == {"percent": 1.0}
         assert state["result"]["outputs"] == ["image_00.png"]
         chunk = await (await worker.client.get(
             f"/scheduler/executions/{attempt_id}/outputs/image_00.png?offset=0", headers=AUTH)).json()
         assert chunk["size_bytes"] == len(PIXELS)
         assert len(__import__("base64").b64decode(chunk["data_b64"])) == len(PIXELS)
+    finally:
+        await worker.stop()
+
+
+async def test_inspect_normalizes_saved_numeric_progress():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    try:
+        path = worker.executions._path(attempt_id)
+        worker.executions._write(path, {"status": "succeeded", "stopped": True, "progress": 0})
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})
+        assert (await response.json())["progress"] == {"percent": 1.0}
     finally:
         await worker.stop()
 

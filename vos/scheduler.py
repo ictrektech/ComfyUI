@@ -324,9 +324,12 @@ class Executions:
     @staticmethod
     def _read(path):
         try:
-            return json.loads(path.read_text())
+            record = json.loads(path.read_text())
         except (OSError, ValueError):
             return {}
+        if type(record.get("progress")) in (int, float):
+            record["progress"] = {"percent": 1.0 if record.get("status") == "succeeded" else 0.0}
+        return record
 
     @staticmethod
     def _write(path, value):
@@ -350,7 +353,7 @@ class Executions:
             if type(fence) is not int or not MODEL_ID.fullmatch(str(body.get("model_id") or "")):
                 raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
             record = {"attempt_id": attempt, "task_id": body.get("task_id"), "fence": fence,
-                      "model_id": body["model_id"], "status": "running", "progress": 0,
+                      "model_id": body["model_id"], "status": "running", "progress": {"percent": 0.0},
                       "result": {}, "stopped": False, "cancel_requested": False}
             self._write(path, record)
             self.pending[attempt] = record
@@ -376,6 +379,8 @@ class Executions:
                 files = self._collect(workspace, result.get("images") or [])
                 record["result"] = {**{key: value for key, value in result.items() if key != "images"},
                                     "outputs": sorted(files)}
+                if record["status"] == "succeeded":
+                    record["progress"] = {"percent": 1.0}
                 self._write(self._files(record["attempt_id"]), files)
                 break
         except asyncio.CancelledError:

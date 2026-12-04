@@ -73,9 +73,6 @@ if [[ "$runtime" == wheel && -f "$wheel_dir/$wheel" ]]; then
         fi
     fi
 fi
-docker buildx build --builder default --load --provenance=false --sbom=false --platform "linux/$arch" \
-    --build-arg "PYTHON_BASE=$base" --build-arg "TORCH_RUNTIME=$runtime" --build-arg "TORCH_INDEX=$index" \
-    "${wheel_args[@]}" -f "$root/docker/Dockerfile.vos" -t "$image" "$root"
 device=cuda
 docker_args=()
 if [[ "$index" == cpu ]]; then
@@ -84,9 +81,12 @@ else
     docker_args+=(--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility)
 fi
 if [[ "$profile" == l4t ]]; then device=l4t; fi
+docker buildx build --builder default --load --provenance=false --sbom=false --platform "linux/$arch" \
+    --build-arg "PYTHON_BASE=$base" --build-arg "TORCH_RUNTIME=$runtime" --build-arg "TORCH_INDEX=$index" \
+    --build-arg "COMFYUI_DEVICE=$device" "${wheel_args[@]}" -f "$root/docker/Dockerfile.vos" -t "$image" "$root"
 docker run --rm "${docker_args[@]}" --entrypoint python3 "$image" -c \
-    'import sys,torch,torchvision; gpu=sys.argv[1]!="cpu"; assert torch.cuda.is_available() if gpu else torch.version.cuda is None; device="cuda" if gpu else "cpu"; assert (torch.ones((2,2),device=device) @ torch.ones((2,2),device=device)).sum().item()==8; print(torch.__version__, device)' "$device"
-docker run --rm "${docker_args[@]}" -e "COMFYUI_DEVICE=$device" -e VOS_USERINFO_URL=http://127.0.0.1/unused \
+    'import os,sys,torch,torchvision; assert os.environ["COMFYUI_DEVICE"] == sys.argv[1]; gpu=sys.argv[1]!="cpu"; assert torch.cuda.is_available() if gpu else torch.version.cuda is None; device="cuda" if gpu else "cpu"; assert (torch.ones((2,2),device=device) @ torch.ones((2,2),device=device)).sum().item()==8; print(torch.__version__, device)' "$device"
+docker run --rm "${docker_args[@]}" -e VOS_USERINFO_URL=http://127.0.0.1/unused \
     --entrypoint python3 "$image" vos/smoke.py
 if [[ "$mode" == --verify-only ]]; then exit 0; fi
 docker push "$image"
