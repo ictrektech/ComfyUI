@@ -86,8 +86,16 @@ async def control(request):
     if request.path.endswith("/transfers") and request.method == "POST":
         return web.json_response({"code": "OK", "data": {"transfer_id": "d" * 64}})
     if request.path.endswith("/model-hub"):
+        mode = "local" if state == "node_local" else "nfs"
         return web.json_response({"code": "OK", "data": {
-            "state": "ready", "weight_transport": "nfs", "configured_transport": "nfs"}})
+            "state": "ready", "weight_transport": mode, "configured_transport": mode}})
+    if request.method == "GET" and request.path in {
+        f"/backend-deployments/{DEPLOYMENT}/models",
+        f"/backend-deployments/{DEPLOYMENT}/model-hub/models",
+    }:
+        return web.json_response({"code": "OK", "data": {"items": []}})
+    if request.path == f"/backend-deployments/{DEPLOYMENT}/model-hub/downloads" and request.method == "POST":
+        return web.json_response({"code": "OK", "data": {"task_id": "download-1"}})
     if request.path.endswith("/complete"):
         return web.json_response({"code": "OK", "data": {"verified": True}})
     if request.path.endswith("/models") and request.method == "POST":
@@ -276,6 +284,28 @@ async def test_register_passes_the_scheduler_business_code_through():
                                   {"deployment_id": DEPLOYMENT, "model_id": "hf://Org/demo"})
         assert status == 409
         assert body["code"] == "BACKEND_EXECUTOR_TARGET_NOT_READY"
+    finally:
+        await close(setup)
+
+
+async def test_downloads_model_into_selected_node_model_hub():
+    setup = await build()
+    try:
+        CONTROL["state"] = "node_local"
+        status, body = await call(setup, "post", "/models",
+                                  {"deployment_id": DEPLOYMENT, "model_id": "hf://Org/demo"})
+        assert status == 202
+        assert body == {"state": "downloading", "task_id": "download-1"}
+        path = f"/backend-deployments/{DEPLOYMENT}"
+        requests = [(method, route, json.loads(body) if body else None)
+                    for method, route, body in CONTROL["requests"] if route.startswith(path)]
+        assert requests == [
+            ("GET", f"{path}/model-hub", None),
+            ("GET", f"{path}/models", None),
+            ("GET", f"{path}/model-hub/models", None),
+            ("POST", f"{path}/model-hub/downloads",
+             {"source": "hf", "model_id": "hf://Org/demo", "files": ["model.safetensors"]}),
+        ]
     finally:
         await close(setup)
 

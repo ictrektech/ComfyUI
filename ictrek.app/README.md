@@ -8,6 +8,8 @@ Comfy Partner Nodes are enabled across the VOS profiles. Local workflows use VOS
 
 In **Issues → Missing Models**, **Download** and **Download All** submit linked Hugging Face or ModelScope model files and standard Diffusers repositories to V-Scheduler. Choose Hugging Face or ModelScope when matching SHA-256 hashes are available. The image bundles the GGUF loaders. Custom nodes can reuse weights with a declared repository link and model directory. The editor refreshes as files become available, keeping the workflow's saved relative paths. The VOS image verifies the download hook against the pinned frontend at build time. Review the hook when upgrading the frontend dependency.
 
+In **Compute nodes**, select a deployment and enter an `hf://owner/repo` or `ms://owner/repo` repository to download compatible weight files when the node uses its own Model Hub. The worker registers verified files automatically. For primary NFS, choose a model published by the primary Model Hub. A source change removes the previous placements from new scheduling while admitted jobs finish. The API remains `POST /app/com.ictrek.comfyui/compute/models` with a deployment ID and Model Hub repository ID.
+
 | Profile | Runtime | Feishu sheet |
 | --- | --- | --- |
 | `amd` | AMD64 NVIDIA CUDA 12.8 | `AMD_with_cuda` |

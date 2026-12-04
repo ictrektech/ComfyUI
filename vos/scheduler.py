@@ -730,7 +730,7 @@ class Client:
 
     async def request_download(self, session, deployment_id, repository, files):
         source, _ = repository.split("://", 1)
-        path = f"backend-deployments/{quote(deployment_id, safe='')}/model-hub"
+        path = f"backend-deployments/{quote(deployment_id, safe='')}"
         registered = await self.call(session, "GET", f"{path}/models")
         target = await self.call(session, "GET", f"{path}/model-hub/models")
         existing = next((row for row in target.get("items", []) if row.get("model_id") == repository), {})
