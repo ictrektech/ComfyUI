@@ -598,23 +598,25 @@ async def ready_models(session):
     return [row for row in models if isinstance(row, dict) and row.get("model_id")]
 
 
+def worker_repositories():
+    registry_path = SHARED / "registry" / "models.json"
+    if registry_path.is_file():
+        registry = json.loads(registry_path.read_text())
+    else:
+        registry = {f"{source}://{folder.parent.parent.name}/{folder.parent.name}":
+                    {"source": source, "status": "ready"}
+                    for source in ("hf", "ms") for folder in (SHARED / "export" / source).glob("*/*/current")}
+    for repo, row in registry.items():
+        if not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", repo):
+            continue
+        source, name = repo.split("://", 1)
+        if row.get("source") == source and row.get("status") == "ready":
+            yield {**row, "model_id": repo, "access_path": f"/data/export/{source}/{name}/current"}
+
+
 def refresh_worker_weights(copied):
     try:
-        registry_path = SHARED / "registry" / "models.json"
-        if registry_path.is_file():
-            registry = json.loads(registry_path.read_text())
-        else:
-            registry = {f"{source}://{folder.parent.parent.name}/{folder.parent.name}":
-                        {"source": source, "status": "ready"}
-                        for source in ("hf", "ms") for folder in (SHARED / "export" / source).glob("*/*/current")}
-        rows = []
-        for repo, row in registry.items():
-            if row.get("source") not in {"hf", "ms"}:
-                continue
-            if not isinstance(repo, str) or not re.fullmatch(r"(hf|ms)://[\w.\-]+/[\w.\-]+", repo):
-                continue
-            source, name = repo.split("://", 1)
-            rows.append({**row, "access_path": f"/data/export/{source}/{name}/current"})
+        rows = list(worker_repositories())
         models.sync_links(PROJECTION, {**models.catalog_links(rows, SHARED), **copied})
     except (OSError, ValueError, AttributeError):
         logging.getLogger(__name__).debug("Shared ComfyUI model index is unavailable")
@@ -627,6 +629,8 @@ async def model_manifest(session, hub_id, *, entry=None, files=None):
         entry = next((row for row in rows if row.get("model_id") == hub_id), None)
     if entry is None:
         raise web.HTTPNotFound(reason="model is not ready on the model hub")
+    if files is not None:
+        return scheduler.model_identifier(entry), await asyncio.to_thread(shared_manifest_files, entry, files)
     source = hub_id.split("://", 1)[0]
     async with session.get(HUB + "/api/v1/models/repository-files",
                            params={"source": source, "model_id": hub_id},
@@ -649,6 +653,32 @@ async def model_manifest(session, hub_id, *, entry=None, files=None):
     if not selected:
         raise web.HTTPUnprocessableEntity(reason="model has no weight files")
     return scheduler.model_identifier(entry), selected
+
+
+def shared_manifest_files(entry, files):
+    source = (SHARED / shared_relative(entry)).resolve(strict=True)
+    if not source.is_relative_to(SHARED.resolve()) or not 1 <= len(files) <= 32:
+        raise web.HTTPUnprocessableEntity(reason="invalid shared weight set")
+    selected = []
+    for index, filename in enumerate(sorted(files)):
+        path = source / filename
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(source) or not resolved.is_file():
+            raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
+        selected.append({"file_id": f"file_{index}", "path": path.name, "size_bytes": resolved.stat().st_size,
+                         "sha256": scheduler.source_sha256(source, resolved),
+                         "shared_path": path.relative_to(SHARED.resolve()).as_posix()})
+    return selected
+
+
+def worker_manifest(model_id):
+    entry = next((row for row in worker_repositories() if scheduler.model_identifier(row) == model_id), None)
+    if entry is None:
+        raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
+    root = (SHARED / shared_relative(entry)).resolve(strict=True)
+    links = models.catalog_links([entry], SHARED)
+    files = {path.relative_to(root).as_posix() for path in links.values() if path.is_file() and path.is_relative_to(root)}
+    return {"source": "shared", "model_id": model_id, "files": shared_manifest_files(entry, files)}
 
 
 async def compatible_primary_models(gateway, session):
@@ -755,9 +785,13 @@ async def reconcile_compute_models(gateway):
                         if mode == "local" and not files.issubset(set(installed.get(repo, {}).get("files") or [])):
                             continue
                         try:
-                            model_id, manifest = await model_manifest(gateway.http, repo, entry=entry, files=files)
+                            model_id = scheduler.model_identifier(entry)
+                            if mode == "local":
+                                manifest = (await client.call(session, "GET", f"{path}/model-hub/models/{model_id}/manifest"))["files"]
+                            else:
+                                _, manifest = await model_manifest(gateway.http, repo, entry=entry, files=files)
                             await client.register(session, row["id"], model_id, manifest)
-                        except (scheduler.Rejected, web.HTTPException, aiohttp.ClientError, TimeoutError, KeyError):
+                        except (scheduler.Rejected, web.HTTPException, aiohttp.ClientError, TimeoutError, KeyError, OSError):
                             continue
                         break
                 except (scheduler.Rejected, aiohttp.ClientError, TimeoutError):
@@ -783,7 +817,7 @@ def add_compute(app, gateway):
             await asyncio.to_thread(refresh_worker_weights, gateway.copied_model_links)
 
         scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local, select_weights),
-                          models, os.environ.get(scheduler.CHANNEL_ENV, ""))
+                          models, os.environ.get(scheduler.CHANNEL_ENV, ""), worker_manifest)
         return
 
     async def require_admin(request):

@@ -19,6 +19,7 @@ import os
 import re
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -87,6 +88,24 @@ def _sha256(path):
         while block := stream.read(MAX_CHUNK):
             digest.update(block)
     return digest.hexdigest()
+
+
+@lru_cache(maxsize=512)
+def _current_sha256(path, fingerprint):
+    return _sha256(path)
+
+
+def source_sha256(snapshot, path):
+    stat = path.stat()
+    fingerprint = (stat.st_dev, stat.st_ino, stat.st_size, *divmod(stat.st_mtime_ns, 1_000_000_000),
+                   *divmod(stat.st_ctime_ns, 1_000_000_000))
+    try:
+        receipt = json.loads((snapshot / ".vos-weight-checksums.lock").read_text())[path.relative_to(snapshot).as_posix()]
+        if receipt["fingerprint"] == list(fingerprint) and HEX64.fullmatch(receipt["sha256"]):
+            return receipt["sha256"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return _current_sha256(path, fingerprint)
 
 
 class Rejected(RuntimeError):
@@ -485,7 +504,7 @@ async def _body(request, limit):
     return await request.read()
 
 
-def install(app, transfers, executions, models, token):
+def install(app, transfers, executions, models, token, manifest_provider=None):
     """Register the worker routes on the gateway application."""
     router = app.router
 
@@ -501,6 +520,15 @@ def install(app, transfers, executions, models, token):
             "async_models": [{"id": key, "task_type": TASK_TYPE} for key in sorted(available)],
             "preemption_modes": [],
         })
+
+    async def local_manifest(request):
+        model_id = request.match_info["model_id"]
+        if manifest_provider is None or not MODEL_ID.fullmatch(model_id):
+            raise web.HTTPNotFound()
+        try:
+            return web.json_response(await asyncio.to_thread(manifest_provider, model_id))
+        except (OSError, ValueError):
+            raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE") from None
 
     async def create_transfer(request):
         manifest = json.loads(await _body(request, 64 * 1024))
@@ -544,6 +572,7 @@ def install(app, transfers, executions, models, token):
 
     for method, path, handler in (
         ("GET", "/scheduler/model-hub", model_hub),
+        ("GET", "/scheduler/model-hub/models/{model_id}/manifest", local_manifest),
         ("GET", "/scheduler/capabilities", capabilities),
         ("POST", "/scheduler/transfers", create_transfer),
         ("GET", "/scheduler/transfers/{transfer_id}", read_transfer),
