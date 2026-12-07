@@ -44,7 +44,7 @@ def placements():
     rows = []
     if API_URL and TOKEN:
         try:
-            request = urllib.request.Request(API_URL + "compute/placements",
+            request = urllib.request.Request(API_URL + "/compute/placements",
                                              headers={"Authorization": "Bearer " + TOKEN})
             with urllib.request.urlopen(request, timeout=3) as response:
                 rows = json.loads(response.read())
@@ -96,7 +96,7 @@ class SchedulerCompute(io.ComfyNode):
         timeout = aiohttp.ClientTimeout(total=TIMEOUT_SECONDS + 60, connect=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             request = {"placement": selected, "graph": graph, "timeout": TIMEOUT_SECONDS}
-            async with session.post(API_URL + "compute/jobs", json=request,
+            async with session.post(API_URL + "/compute/jobs", json=request,
                                     headers={"Authorization": "Bearer " + TOKEN}) as response:
                 text = await response.text()
                 if response.status >= 400:
