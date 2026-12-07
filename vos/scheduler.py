@@ -645,16 +645,25 @@ class Client:
         return {"code": "OK", "nodes": nodes, "targets": len(reachable)}
 
     async def placements(self, session, app_id):
+        """Running deployments of this application; one row per deployed node."""
         deployments = await self.call(session, "GET", "backend-deployments")
+        inventory = await self.inventory(session)
         rows = []
-        for deployment in deployments.get("items") or []:
-            if (deployment.get("app_id") != app_id or deployment.get("state") != "running"
-                or deployment.get("weight_reconfiguring")):
+        for row in deployments.get("items") or []:
+            if (row.get("app_id") != app_id or row.get("state") != "running"
+                    or row.get("weight_reconfiguring") or not row.get("endpoint")):
                 continue
-            if (deployment.get("config") or {}).get("application") != APPLICATION:
+            config = row.get("config") or {}
+            # Deployments created before the owner credential existed cannot be driven.
+            if config.get("application") != APPLICATION or not config.get("drive_token"):
                 continue
-            models = await self.call(session, "GET", f"backend-deployments/{deployment['id']}/models")
-            rows.extend({**row, "deployment_id": deployment["id"]} for row in models.get("items") or [])
+            node = inventory.get((row.get("target_kind"), row.get("target_id"))) or {}
+            rows.append({
+                "deployment_id": row["id"], "node_id": row["target_id"],
+                "node_name": node.get("name") or node.get("hostname") or row["target_id"],
+                "profile": row.get("profile"), "endpoint": row["endpoint"],
+                "drive_token": config.get("drive_token") or "",
+            })
         return rows
 
     async def inventory(self, session):
@@ -700,7 +709,8 @@ class Client:
             "request_key": request_key,
             "target": {"kind": node["kind"], "id": node["id"], "profile": node["profile"]},
             "image": node["image"], "container_port": 8188,
-            "config": {"mode": MODE, "application": APPLICATION, "profile": node["profile"]},
+            "config": {"mode": MODE, "application": APPLICATION, "profile": node["profile"],
+                       "drive_token": hmac.new(self.token.encode(), request_key.encode(), "sha256").hexdigest()},
         })
 
     async def change(self, session, deployment_id, action):
@@ -710,56 +720,49 @@ class Client:
     async def remove(self, session, deployment_id):
         return await self.call(session, "DELETE", f"backend-deployments/{quote(deployment_id, safe='')}")
 
-    async def register(self, session, deployment_id, model_id, files):
-        path = f"backend-deployments/{quote(deployment_id, safe='')}"
-        manifest = {"model_id": model_id, "source": "shared", "files": files}
-        receipt = await self.call(session, "POST", f"{path}/transfers", json=manifest)
-        transfer_id = receipt["transfer_id"]
-        verified = await self.call(session, "POST", f"{path}/transfers/{transfer_id}/complete",
-                                   timeout=aiohttp.ClientTimeout(total=325, connect=5))
-        if verified.get("verified") is not True:
-            raise RuntimeError("V-Scheduler did not verify the model weights")
-        return await self.call(session, "POST", f"{path}/models",
-                               json={"model_id": model_id, "transfer_id": transfer_id})
+    @staticmethod
+    async def _worker(worker, token, method, url, payload=None):
+        async with worker.request(method, url, json=payload,
+                                  headers={"Authorization": "Bearer " + token}) as response:
+            body = await response.json(content_type=None)
+            if response.status >= 400:
+                reason = body.get("reason") if isinstance(body, dict) else None
+                raise RuntimeError(f"worker rejected the request ({response.status}"
+                                   f"{': ' + reason if reason else ''})")
+            return body
 
-    async def run(self, session, placement, graph, timeout):
-        payload = {
-            "protocol_version": 1, "app_task_id": uuid.uuid4().hex,
-            "executor": {"id": placement["executor_id"], "contract_version": "1",
-                         "task_type": placement["task_type"]},
-            "parameters": graph, "inputs": [],
-        }
-        task = await self.call(session, "POST", "tasks", json=payload,
-                               headers={"Idempotency-Key": payload["app_task_id"]})
-        task_id = task["task_id"]
-        deadline = time.monotonic() + timeout
-        while True:
-            state = await self.call(session, "GET", f"tasks/{task_id}")
-            if state.get("status") in {"succeeded", "failed", "cancelled"}:
-                break
-            if time.monotonic() >= deadline:
-                await self.call(session, "POST", f"tasks/{task_id}/cancel", json={})
-                raise RuntimeError("remote task timed out")
-            await asyncio.sleep(1)
-        if state.get("status") != "succeeded":
-            error = (state.get("result") or {}).get("error")
-            raise RuntimeError(f"remote task {state.get('status')}: {error or 'no error reported'}")
-        return state
-
-    async def outputs(self, session, deployment_id, state):
-        attempt, fence = state["attempt_id"], str(state["fence"])
-        results = []
-        for name in (state.get("result") or {}).get("outputs") or []:
-            path = f"backend-deployments/{deployment_id}/executions/{attempt}/outputs/{quote(name, safe='')}"
-            chunks, offset, size = [], 0, None
-            while size is None or offset < size:
-                data = await self.call(session, "GET", f"{path}?offset={offset}",
-                                       headers={"x-scheduler-fence": fence})
-                size = data["size_bytes"]
-                chunk = base64.b64decode(data["data_b64"])
-                if not chunk:
+    async def run(self, placement, graph, timeout):
+        """Run the graph on the deployed worker and return its output files."""
+        token = placement["drive_token"]
+        if not token:
+            raise RuntimeError("deployment is missing its drive credential; redeploy it")
+        attempt, base = uuid.uuid4().hex, str(placement["endpoint"]).rstrip("/")
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, connect=5)) as worker:
+            start = {"task_id": attempt, "fence": 0, "model_id": "graph", "parameters": graph}
+            await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/start", start)
+            deadline = time.monotonic() + timeout
+            while True:
+                state = await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/inspect", {})
+                if state.get("status") in {"succeeded", "failed", "cancelled"} and state.get("stopped"):
                     break
-                chunks.append(chunk)
-                offset += len(chunk)
-            results.append(b"".join(chunks))
-        return results
+                if time.monotonic() >= deadline:
+                    await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/cancel", {"fence": 0})
+                    raise RuntimeError("remote execution timed out")
+                await asyncio.sleep(1)
+            if state["status"] != "succeeded":
+                error = (state.get("result") or {}).get("error")
+                raise RuntimeError(f"remote execution {state['status']}: {error or 'no error reported'}")
+            images = []
+            for name in (state.get("result") or {}).get("outputs") or []:
+                path = f"{base}/scheduler/executions/{attempt}/outputs/{quote(name, safe='')}"
+                chunks, offset, size = [], 0, None
+                while size is None or offset < size:
+                    chunk = await self._worker(worker, token, "GET", f"{path}?offset={offset}")
+                    size = chunk["size_bytes"]
+                    data = base64.b64decode(chunk["data_b64"])
+                    if not data:
+                        break
+                    chunks.append(data)
+                    offset += len(data)
+                images.append(b"".join(chunks))
+        return images

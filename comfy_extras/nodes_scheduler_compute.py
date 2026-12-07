@@ -34,7 +34,9 @@ _CACHE = {"expires": 0.0, "value": {}}
 
 
 def placement_label(placement):
-    return f"{placement.get('node_id') or 'node'} / {placement.get('model_id')}"
+    node = placement.get("node_name") or placement.get("node_id") or "node"
+    port = str(placement.get("endpoint") or "").rsplit(":", 1)[-1]
+    return f"{node} :{port}" if port.isdigit() else node
 
 
 def placements():
@@ -51,7 +53,7 @@ def placements():
         except (OSError, ValueError):
             logging.warning("V-Scheduler placements are unavailable")
     value = {placement_label(row): row for row in rows
-             if isinstance(row, dict) and row.get("executor_id") and row.get("deployment_id")}
+             if isinstance(row, dict) and row.get("deployment_id") and row.get("endpoint")}
     _CACHE.update(expires=time.monotonic() + PLACEMENT_TTL, value=value)
     return value
 
@@ -72,14 +74,14 @@ class SchedulerCompute(io.ComfyNode):
             display_name="Remote Node Compute",
             category="remote",
             description="Runs a workflow template on a node deployed through V-Scheduler. "
-                        "Nodes appear here after the deployment registers a model.",
+                        "Nodes appear here once a backend deployment is running.",
             inputs=[
                 io.Combo.Input("placement", options=keys, default=keys[0],
-                               tooltip="Node and model registered with V-Scheduler."),
+                               tooltip="Node with a running V-Scheduler backend deployment."),
                 io.Combo.Input("workflow", options=graphs, default=graphs[0],
                                tooltip="Template in comfy_extras/scheduler_workflows."),
                 io.String.Input("params", default="{}", multiline=True,
-                                tooltip="JSON object that fills the template placeholders."),
+                                tooltip="JSON object that fills the template placeholders; weight names follow the node's shared model index."),
             ],
             outputs=[io.Image.Output()],
         )

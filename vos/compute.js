@@ -37,7 +37,7 @@
     state: ['状态', 'State'],
     deploy: ['部署', 'Deploy'],
     remove: ['删除', 'Remove'],
-    weightsAutomatic: ['模型由节点自动登记', 'The node registers its models automatically'],
+    weightsAutomatic: ['模型来自节点共享目录', 'Models come from the node share'],
     weightsSwitch: ['正在切换权重来源', 'Switching weight source'],
     refresh: ['刷新', 'Refresh'],
     failed: ['操作失败：', 'Failed: '],
@@ -48,11 +48,7 @@
     noPublishedImages: ['已安装的应用包没有声明镜像清单。重新打包并安装 ComfyUI 后才会出现可用节点。', 'The installed package declares no image list. Repackage and install ComfyUI before nodes appear.'],
     noMatchingNodes: ['节点 Profile 与已发布镜像不匹配。检查节点 Profile 与安装包里的镜像清单。', 'No node Profile matches the published images. Check the node Profile and the installed image list.'],
     nodeNotApproved: ['该节点未对本应用放行。', 'This node is not approved for the application.'],
-    notReady: ['该节点还没有已审批的计算 Agent，或心跳已过期。去 V-Scheduler 节点管理补审批。', 'No approved compute agent on this node, or its heartbeat expired. Approve it in V-Scheduler node management.'],
-    notAdvertised: ['该节点未声明这个模型。检查 worker 的 capabilities。', 'The node does not advertise this model. Check the worker capabilities.'],
     tasksActive: ['该部署仍有排队或执行中的任务，稍后再试。', 'The deployment still has queued or running work. Try again later.'],
-    bindingConflict: ['该模型的预算登记与已有记录不同。删掉旧登记后重试。', 'The budget differs from the existing binding. Remove the old one and retry.'],
-    modelNotRegistered: ['模型还没登记。', 'The model is not registered yet.'],
     stateConflict: ['该部署状态已变化，刷新后再操作。', 'The deployment state changed. Refresh and retry.'],
     busy: ['该部署正在处理另一个操作。', 'Another operation is running on this deployment.'],
     startFailed: ['worker 启动失败。', 'The worker failed to start.'],
@@ -66,17 +62,13 @@
     NO_NODES: 'noNodes', NO_PUBLISHED_IMAGES: 'noPublishedImages',
     NO_MATCHING_NODES: 'noMatchingNodes',
     NODE_NOT_APPROVED: 'nodeNotApproved',
-    BACKEND_EXECUTOR_TARGET_NOT_READY: 'notReady',
     BACKEND_IMAGE_NOT_PUBLISHED: 'noPublishedImages',
-    BACKEND_MODEL_NOT_ADVERTISED: 'notAdvertised',
     BACKEND_TASKS_ACTIVE: 'tasksActive',
     BACKEND_STATE_CONFLICT: 'stateConflict',
     BACKEND_BUSY: 'busy',
     BACKEND_START_FAILED: 'startFailed',
     BACKEND_CLEANUP_FAILED: 'cleanupFailed',
-    BACKEND_WEIGHT_CLEANUP_FAILED: 'cleanupFailed',
-    BACKEND_MODEL_BINDING_CONFLICT: 'bindingConflict',
-    COMPUTE_MODEL_NOT_REGISTERED: 'modelNotRegistered'
+    BACKEND_WEIGHT_CLEANUP_FAILED: 'cleanupFailed'
   }
   const explain = (code, fallback = '') =>
     codes[code] ? t(codes[code]) : (code ? t('failed') + code : fallback)
@@ -313,11 +305,6 @@
           const info = document.createElement('span')
           info.textContent = t('weightsAutomatic')
           actions.append(info)
-          for (const id of item.registered_models || []) {
-            const model = document.createElement('span')
-            model.textContent = id
-            actions.append(model)
-          }
           for (const job of item.downloads || []) {
             const progress = document.createElement('span')
             progress.textContent = [job.model_id, job.phase,

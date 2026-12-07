@@ -1,8 +1,10 @@
 """The compute panel routes and the V-Scheduler control-plane client."""
 
 import asyncio
+import base64
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -36,6 +38,8 @@ import scheduler  # noqa: E402
 
 TOKEN = "a" * 64
 DEPLOYMENT = "a" * 32
+DRIVE_TOKEN = "d" * 64
+DRIVE_URL = "http://127.0.0.1:1"
 PREFIX = "/app/com.ictrek.comfyui/compute"
 CONTROL = {"state": "ok", "requests": []}
 
@@ -68,7 +72,8 @@ async def control(request):
         return web.json_response({"code": "OK", "data": {"items": [
             {"id": DEPLOYMENT, "app_id": "com.ictrek.comfyui", "state": "running",
              "target_kind": "ssh", "target_id": "node-1", "profile": "amd-cuda",
-             "config": {"application": "comfyui"}},
+             "endpoint": CONTROL.get("endpoint", DRIVE_URL),
+             "config": {"application": "comfyui", "drive_token": DRIVE_TOKEN}},
             {"id": "b" * 32, "app_id": "other", "state": "running"},
             {"id": "c" * 32, "app_id": "com.ictrek.comfyui", "state": "removed"},
             {"id": "d" * 32, "app_id": "com.ictrek.comfyui", "state": "deleting"}]}})
@@ -83,15 +88,6 @@ async def control(request):
         action = request.path.rsplit("/", 1)[1]
         return web.json_response({"code": "OK", "data": {
             "id": DEPLOYMENT, "state": "pending" if action == "start" else "stopping"}})
-    if request.path.endswith("/transfers") and request.method == "POST":
-        return web.json_response({"code": "OK", "data": {"transfer_id": "d" * 64}})
-    if request.method == "GET" and request.path == f"/backend-deployments/{DEPLOYMENT}/models":
-        return web.json_response({"code": "OK", "data": {"items": [{"model_id": "hf-org-demo"}]}})
-    if request.path == f"/backend-deployments/{DEPLOYMENT}/model-hub/downloads":
-        return web.json_response({"code": "OK", "data": {"items": [
-            {"model_id": "hf://Org/demo", "phase": "READY", "bytes_total": 10, "bytes_received": 5}]}})
-    if request.path.endswith("/complete"):
-        return web.json_response({"code": "OK", "data": {"verified": True}})
     raise web.HTTPNotFound()
 
 
@@ -223,8 +219,8 @@ async def test_nodes_only_lists_targets_with_a_published_image():
         assert body["nodes"][0]["image"] == "registry/comfyui:amd"
         assert [row["id"] for row in body["deployments"]] == [DEPLOYMENT]
         assert body["deployments"][0]["target_name"] == "gpu"
-        # The panel reports what the node registered; it never registers a model itself.
-        assert body["deployments"][0]["registered_models"] == ["hf-org-demo"]
+        # The panel never reports registered models: the deployment owns no catalog.
+        assert "registered_models" not in body["deployments"][0]
     finally:
         await close(setup)
 
@@ -251,8 +247,11 @@ async def test_deploy_sends_the_published_image_and_channel_mode():
         assert sent[0]["target"] == {"kind": "ssh", "id": "node-1", "profile": "amd-cuda"}
         assert sent[0]["image"] == "registry/comfyui:amd"
         assert sent[0]["container_port"] == 8188
-        assert sent[0]["config"] == {"mode": "application-backend-v1",
-                                     "application": "comfyui", "profile": "amd-cuda"}
+        config = sent[0]["config"]
+        assert {key: config[key] for key in ("mode", "application", "profile")} == {
+            "mode": "application-backend-v1", "application": "comfyui", "profile": "amd-cuda"}
+        # The worker credential is derived from the stable request key, so retries reuse it.
+        assert re.fullmatch(r"[0-9a-f]{64}", config["drive_token"])
     finally:
         await close(setup)
 
@@ -329,3 +328,58 @@ async def test_client_placements_skip_other_applications_and_stopped_rows():
         assert [row["id"] for row in rows] == [DEPLOYMENT]
     finally:
         await close(setup)
+
+
+async def test_placements_are_running_deployments_with_their_drive_credential():
+    setup = await build()
+    try:
+        client = scheduler.Client(gateway.SCHEDULER["url"], TOKEN)
+        async with client.session() as session:
+            rows = await client.placements(session, "com.ictrek.comfyui")
+        assert [(row["deployment_id"], row["node_id"], row["node_name"]) for row in rows] == [
+            (DEPLOYMENT, "node-1", "gpu")]
+        assert rows[0]["drive_token"] == DRIVE_TOKEN and rows[0]["profile"] == "amd-cuda"
+    finally:
+        await close(setup)
+
+
+async def test_run_drives_the_deployed_worker_and_returns_its_images():
+    seen = {}
+
+    async def worker_route(request):
+        attempt = request.match_info["attempt"]
+        path = request.path
+        if request.headers.get("Authorization") != "Bearer " + DRIVE_TOKEN:
+            return web.json_response({"reason": "UNAUTHORIZED"}, status=401)
+        if path.endswith("/start"):
+            seen["start"] = await request.json()
+            return web.json_response({"attempt_id": attempt, "status": "running"})
+        if path.endswith("/inspect"):
+            return web.json_response({"attempt_id": attempt, "status": "succeeded", "stopped": True,
+                                      "result": {"outputs": ["image_00.png"]}})
+        if "/outputs/" in path:
+            offset = int(request.query["offset"])
+            payload = b"png"
+            chunk = payload[offset:offset + 2]
+            return web.json_response({"file_id": "image_00.png", "offset": offset, "size_bytes": len(payload),
+                                      "sha256": "e" * 64, "data_b64": base64.b64encode(chunk).decode()})
+        raise web.HTTPNotFound()
+
+    application = web.Application()
+    application.router.add_route("*", "/scheduler/executions/{attempt}/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    try:
+        CONTROL["endpoint"] = f"http://127.0.0.1:{server.port}"
+        client = scheduler.Client(gateway.SCHEDULER["url"], TOKEN)
+        async with client.session() as session:
+            rows = await client.placements(session, "com.ictrek.comfyui")
+            images = await client.run(rows[0], {"1": {"class_type": "Fixture"}}, 5)
+        assert images == [b"png"]
+        assert seen["start"]["parameters"] == {"1": {"class_type": "Fixture"}}
+        assert seen["start"]["fence"] == 0
+    finally:
+        CONTROL.pop("endpoint")
+        await close(setup)
+        await server.close()
