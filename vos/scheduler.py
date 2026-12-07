@@ -499,10 +499,11 @@ class Executions:
         return "succeeded", {"images": images}
 
 
-def _guard(handler, token):
+def _guard(handler, *tokens):
+    accepted = ["Bearer " + token for token in tokens if token]
     async def wrapped(request):
         supplied = request.headers.get("Authorization", "")
-        if not token or not hmac.compare_digest(supplied, "Bearer " + token):
+        if not any(hmac.compare_digest(supplied, value) for value in accepted):
             raise web.HTTPUnauthorized()
         return await handler(request)
     return wrapped
@@ -514,8 +515,12 @@ async def _body(request, limit):
     return await request.read()
 
 
-def install(app, transfers, executions, models, token, manifest_provider=None):
-    """Register the worker routes on the gateway application."""
+def install(app, transfers, executions, models, token, manifest_provider=None, drive_token=""):
+    """Register the worker routes on the gateway application.
+
+    ``drive_token`` lets the deployment's owning application drive its own
+    worker, so it can run graphs without becoming a schedulable compute node.
+    """
     router = app.router
 
     async def model_hub(_request):
@@ -594,7 +599,7 @@ def install(app, transfers, executions, models, token, manifest_provider=None):
         ("POST", "/scheduler/executions/{attempt}/cancel", cancel),
         ("GET", "/scheduler/executions/{attempt}/outputs/{file_id}", output),
     ):
-        router.add_route(method, path, _guard(handler, token))
+        router.add_route(method, path, _guard(handler, token, drive_token))
 
 
 class Client:

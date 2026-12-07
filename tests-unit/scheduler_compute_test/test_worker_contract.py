@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT / "vos"))
 import scheduler  # noqa: E402
 
 TOKEN = "a" * 64
+DRIVE = "b" * 64
 AUTH = {"Authorization": "Bearer " + TOKEN}
 GRAPH = {"1": {"class_type": "KSampler", "inputs": {"seed": 1}}}
 PIXELS = b"\x89PNG\r\n\x1a\n" + b"0" * 40
@@ -126,7 +127,7 @@ async def make_worker(models):
     transfers = scheduler.Transfers(DATA / "weight-transfers", SHARED)
     executions = scheduler.Executions(DATA / "scheduler", local)
     app = web.Application()
-    scheduler.install(app, transfers, executions, catalog, TOKEN)
+    scheduler.install(app, transfers, executions, catalog, TOKEN, drive_token=DRIVE)
     client = TestClient(TestServer(app))
     await client.start_server()
     worker = Worker(comfy, upstream, executions, transfers)
@@ -368,3 +369,37 @@ async def test_worker_config_selects_only_comfyui():
         assert scheduler.worker_config()["application"] == "comfyui"
     finally:
         os.environ.pop(scheduler.CONFIG_ENV, None)
+
+
+async def test_deployment_owner_drives_its_worker_with_the_drive_credential():
+    worker = await make_worker({})
+    attempt_id = attempt()
+    try:
+        assert (await worker.client.get("/scheduler/capabilities",
+                                        headers={"Authorization": "Bearer " + DRIVE})).status == 200
+        started = await worker.client.post(f"/scheduler/executions/{attempt_id}/start",
+                                          headers={"Authorization": "Bearer " + DRIVE},
+                                          json={"task_id": attempt_id, "fence": 0,
+                                                "model_id": "graph", "parameters": {"1": {}}})
+        assert started.status == 200
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        inspected = await worker.client.post(f"/scheduler/executions/{attempt_id}/inspect",
+                                            headers={"Authorization": "Bearer " + DRIVE}, json={})
+        body = await inspected.json()
+        assert body["status"] == "succeeded" and body["stopped"] is True
+        assert body["result"]["outputs"] == ["image_00.png"]
+        image = await worker.client.get(
+            f"/scheduler/executions/{attempt_id}/outputs/image_00.png?offset=0",
+            headers={"Authorization": "Bearer " + DRIVE})
+        assert image.status == 200 and (await image.json())["size_bytes"] == len(PIXELS)
+    finally:
+        await worker.stop()
+
+
+async def test_drive_credential_is_rejected_when_the_deployment_has_none():
+    worker = await make_worker({})
+    try:
+        assert (await worker.client.get("/scheduler/capabilities",
+                                        headers={"Authorization": "Bearer " + "c" * 64})).status == 401
+    finally:
+        await worker.stop()

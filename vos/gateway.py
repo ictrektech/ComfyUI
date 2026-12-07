@@ -780,7 +780,8 @@ def add_compute(app, gateway):
             await asyncio.to_thread(refresh_worker_weights, gateway.copied_model_links)
 
         scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local, select_weights),
-                          models, os.environ.get(scheduler.CHANNEL_ENV, ""), worker_manifest)
+                          models, os.environ.get(scheduler.CHANNEL_ENV, ""), worker_manifest,
+                          (WORKER or {}).get("drive_token", ""))
         return
 
     async def require_admin(request):
