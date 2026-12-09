@@ -116,6 +116,15 @@ def shared_model_groups():
     return groups
 
 
+def shared_model_gid():
+    """Group the model reader must run in; NFSv4 does not grant supplementary groups."""
+    try:
+        directory = SHARED.stat()
+    except OSError:
+        return None
+    return directory.st_gid or None
+
+
 def token_payload(token):
     try:
         payload = token.split(".")[1]
@@ -327,7 +336,8 @@ class Gateway:
                 "--base-directory", str(workspace), "--models-directory", str(PROJECTION),
                 "--disable-all-custom-nodes", "--whitelist-custom-nodes", "ComfyUI-GGUF",
                 "--disable-auto-launch", *flags,
-                cwd=workspace, env=env, user=uid, group=uid, extra_groups=sorted(groups), umask=0o077,
+                cwd=workspace, env=env, user=uid, group=shared_model_gid() or uid,
+                extra_groups=sorted(groups), umask=0o077,
                 start_new_session=True), port, time.monotonic(), inflight=1)
             self.workers[login.subject] = worker
             return worker

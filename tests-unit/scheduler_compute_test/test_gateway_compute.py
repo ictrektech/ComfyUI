@@ -383,3 +383,15 @@ async def test_run_drives_the_deployed_worker_and_returns_its_images():
         CONTROL.pop("endpoint")
         await close(setup)
         await server.close()
+
+
+async def test_model_reader_runs_in_the_shared_mount_group():
+    # NFSv4 grants weight access through the primary group only, so the reader
+    # process must start in the mount's group rather than its own.
+    assert gateway.shared_model_gid() == gateway.SHARED.stat().st_gid
+    original = gateway.SHARED
+    gateway.SHARED = Path(tempfile.mkdtemp()) / "absent"
+    try:
+        assert gateway.shared_model_gid() is None
+    finally:
+        gateway.SHARED = original
