@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import stat
@@ -42,6 +43,9 @@ PROJECTION = Path(os.getenv("COMFYUI_MODEL_INDEX", "/run/comfyui/models"))
 USERINFO = "" if WORKER else os.environ["VOS_USERINFO_URL"]
 HUB = os.getenv("COMFYUI_MODEL_HUB_URL", "http://v-scheduler-model-hub:6005")
 SLOTS = max(1, min(4, int(os.getenv("COMFYUI_MAX_WORKERS", "1"))))
+# Vendored packs that load even though custom nodes are disabled. A true value means the pack writes
+# next to its code, so each user gets a writable copy instead of a link into the read-only image.
+PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
 IDLE = 600
 STARTUP_TIMEOUT = 180
 
@@ -158,6 +162,7 @@ class Gateway:
     def __init__(self):
         self.workers = {}
         self.sessions = {}
+        self.origins = {}
         self.lock = asyncio.Lock()
         DATA.mkdir(parents=True, exist_ok=True)
         os.chmod(DATA, 0o711)
@@ -269,6 +274,48 @@ class Gateway:
             os.chown(tmp, uid, uid)
         return workspace, uid
 
+    def bundled_nodes(self, workspace, uid, origin, subject):
+        """Custom-node directory for one ComfyUI process: read-only packs are linked, stateful ones are copied."""
+        nodes = workspace / "custom_nodes"
+        if not nodes.exists():
+            nodes.mkdir(mode=0o700)
+            os.chown(nodes, uid, uid)
+        for source in (VOS / "vendor").iterdir():
+            target = nodes / source.name
+            if not PACKS.get(source.name):
+                if not target.exists():
+                    target.symlink_to(source)
+                continue
+            stamp_file = nodes / f".{source.name}.stamp"
+            stamp = str(max(path.stat().st_mtime_ns for path in (source, *source.rglob("*"))))
+            # The pack writes gpu_config.json inside its own directory, so the copy's mtime is no stamp.
+            if target.is_dir() and stamp_file.exists() and stamp_file.read_text() == stamp:
+                continue
+            config = target / "gpu_config.json"
+            saved = config.read_bytes() if config.is_file() else None
+            if target.is_symlink():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            shutil.copytree(source, target)
+            for path in [target, *target.rglob("*")]:
+                os.chown(path, uid, uid)
+            if saved is not None:
+                config.write_bytes(saved)
+                os.chmod(config, 0o600)
+                os.chown(config, uid, uid)
+            stamp_file.write_text(stamp)
+            os.chown(stamp_file, uid, uid)
+        # ComfyUI-Distributed posts worker results here, so the compute node must be able to reach it.
+        config = nodes / "ComfyUI-Distributed" / "gpu_config.json"
+        if origin and config.parent.is_dir():
+            settings = json.loads(config.read_text()) if config.exists() else {}
+            settings.setdefault("master", {})["host"] = f"{origin}/editor/workspace/{workspace_scope(subject)}"
+            config.write_text(json.dumps(settings, indent=2))
+            os.chmod(config, 0o600)
+            os.chown(config, uid, uid)
+        return nodes
+
     async def stop(self, worker):
         if worker.process.returncode is not None:
             return
@@ -319,7 +366,8 @@ class Gateway:
             env.update(HOME=str(workspace), USER=f"comfyui-{uid}", LOGNAME=f"comfyui-{uid}",
                        XDG_CACHE_HOME=str(workspace / ".cache"), TMPDIR=str(workspace / "tmp"),
                        TORCHINDUCTOR_CACHE_DIR=str(workspace / ".cache" / "torchinductor"),
-                       VOS_COMFYUI_BUNDLED_NODES=str(VOS / "vendor"),
+                       VOS_COMFYUI_BUNDLED_NODES=str(self.bundled_nodes(workspace, uid, self.origins.get(login.subject),
+                                                                         login.subject)),
                        COMFYUI_VOS_SUB=login.subject,
                        COMFYUI_INTERNAL_URL=f"http://127.0.0.1:8188{BASE}",
                        COMFYUI_INTERNAL_TOKEN=INTERNAL,
@@ -334,7 +382,7 @@ class Gateway:
             worker = Worker(await asyncio.create_subprocess_exec(
                 sys.executable, str(ROOT / "main.py"), "--listen", "127.0.0.1", "--port", str(port),
                 "--base-directory", str(workspace), "--models-directory", str(PROJECTION),
-                "--disable-all-custom-nodes", "--whitelist-custom-nodes", "ComfyUI-GGUF",
+                "--disable-all-custom-nodes", "--whitelist-custom-nodes", *PACKS,
                 "--disable-auto-launch", *flags,
                 cwd=workspace, env=env, user=uid, group=shared_model_gid() or uid,
                 extra_groups=sorted(groups), umask=0o077,

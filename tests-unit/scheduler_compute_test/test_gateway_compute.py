@@ -395,3 +395,60 @@ async def test_model_reader_runs_in_the_shared_mount_group():
         assert gateway.shared_model_gid() is None
     finally:
         gateway.SHARED = original
+
+
+
+def test_bundled_nodes_points_the_distributed_master_at_the_editor_scope(tmp_path, monkeypatch):
+    vendor = tmp_path / "vendor"
+    pack = vendor / "ComfyUI-Distributed"
+    pack.mkdir(parents=True)
+    (pack / "gpu_config.json").write_text(json.dumps({"workers": [{"id": "kept"}]}))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    original = gateway.VOS
+    gateway.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
+    gateway.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    try:
+        uid = os.getuid()
+        nodes = gateway.Gateway.bundled_nodes(gateway.Gateway.__new__(gateway.Gateway), workspace, uid,
+                                              "https://10.0.0.9:1180/app/com.ictrek.comfyui", "user@example")
+        settings = json.loads((nodes / "ComfyUI-Distributed" / "gpu_config.json").read_text())
+    finally:
+        gateway.VOS = original
+    assert settings["master"]["host"] == (
+        "https://10.0.0.9:1180/app/com.ictrek.comfyui/editor/workspace/"
+        + gateway.workspace_scope("user@example"))
+    assert settings["workers"] == [{"id": "kept"}]
+
+
+
+def test_bundled_nodes_keeps_the_worker_list(tmp_path, monkeypatch):
+    # The pack saves gpu_config.json inside its own copy, which changes that directory's mtime.
+    vendor = tmp_path / "vendor"
+    pack = vendor / "ComfyUI-Distributed"
+    pack.mkdir(parents=True)
+    (pack / "web").mkdir()
+    (pack / "web" / "main.js").write_text("// pack")
+    os.utime(pack / "web" / "main.js", (1, 1))  # a pack shipped long before the workspace exists
+    os.utime(pack / "web", (1, 1))
+    os.utime(pack, (1, 1))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    original = gateway.VOS
+    gateway.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
+    gateway.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    instance = gateway.Gateway.__new__(gateway.Gateway)
+    origin = "http://10.0.0.9:1182/app/com.ictrek.comfyui"
+    try:
+        nodes = gateway.Gateway.bundled_nodes(instance, workspace, os.getuid(), origin, "user@example")
+        config = nodes / "ComfyUI-Distributed" / "gpu_config.json"
+        config.write_text(json.dumps({"master": {}, "workers": [{"id": "kept"}]}))
+        gateway.Gateway.bundled_nodes(instance, workspace, os.getuid(), origin, "user@example")
+        assert json.loads(config.read_text())["workers"] == [{"id": "kept"}]
+        os.utime(pack / "web" / "main.js", (2, 2))  # a refreshed pack must still keep the user's workers
+        gateway.Gateway.bundled_nodes(instance, workspace, os.getuid(), origin, "user@example")
+        assert json.loads(config.read_text())["workers"] == [{"id": "kept"}]
+    finally:
+        gateway.VOS = original
