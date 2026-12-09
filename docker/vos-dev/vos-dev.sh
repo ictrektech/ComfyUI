@@ -100,17 +100,21 @@ ensure_port_free() {
   fi
 }
 
-# The image ships the GGUF nodes under /opt/comfyui/vos/vendor, and the source mount
+# The image ships the bundled nodes under /opt/comfyui/vos/vendor, and the source mount
 # covers that path. Copy them to the stage directory once and mount them back.
 prepare_vendor() {
-  local target="$COMFYUI_DEV_VENDOR/ComfyUI-GGUF"
-  [ -f "$target/nodes.py" ] && return 0
-  mkdir -p "$target"
-  log "copying the bundled GGUF nodes out of $1"
-  if docker cp "$1:/opt/comfyui/vos/vendor/ComfyUI-GGUF/." "$target" >/dev/null 2>&1; then
-    return 0
-  fi
-  warn "cannot copy the bundled GGUF nodes: GGUF workflows stay broken in the dev editor"
+  local name target
+  for name in ComfyUI-GGUF ComfyUI-Distributed; do
+    target="$COMFYUI_DEV_VENDOR/$name"
+    [ -n "$(ls -A "$target" 2>/dev/null)" ] && continue
+    mkdir -p "$target"
+    log "copying the bundled $name nodes out of $1"
+    if docker cp "$1:/opt/comfyui/vos/vendor/$name/." "$target" >/dev/null 2>&1; then
+      continue
+    fi
+    rmdir "$target" 2>/dev/null || true
+    warn "cannot copy the bundled $name nodes: rebuild the image, or that pack stays unavailable in the dev editor"
+  done
 }
 
 # New dependencies need a rebuilt image; the mounted source cannot install them.

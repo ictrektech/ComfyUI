@@ -54,6 +54,13 @@ RUN mkdir -p vos/vendor/ComfyUI-GGUF \
     && rm /tmp/comfyui-gguf.tar.gz \
     && PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL= python3 -m pip install --no-cache-dir \
         --index-url https://pypi.org/simple gguf==0.19.0
+ADD --checksum=sha256:93abaa454c53afd00778d5409b2716182e8cde7c710f4c15ff47a21fc35fa9a7 https://codeload.github.com/robertvoy/ComfyUI-Distributed/tar.gz/ca2598844f77a99e9fb2e82330fca4dc1ddcdef2 /tmp/comfyui-distributed.tar.gz
+RUN mkdir -p vos/vendor/ComfyUI-Distributed \
+    && tar -xzf /tmp/comfyui-distributed.tar.gz -C vos/vendor/ComfyUI-Distributed --strip-components=1 \
+    && rm /tmp/comfyui-distributed.tar.gz
+# The pack builds its API URLs from window.location.origin, which loses the /app/<app>/editor/<workspace>/ prefix.
+RUN sed -i 's|window.location.origin|new URL(".", window.location.href).href.slice(0, -1)|' \
+    vos/vendor/ComfyUI-Distributed/web/main.js vos/vendor/ComfyUI-Distributed/web/workerLifecycle.js
 ARG COMFYUI_DEVICE=cpu
 ENV COMFYUI_DEVICE=${COMFYUI_DEVICE}
 EXPOSE 8188
