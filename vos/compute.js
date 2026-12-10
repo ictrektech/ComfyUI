@@ -52,7 +52,9 @@
     busy: ['该部署正在处理另一个操作。', 'Another operation is running on this deployment.'],
     startFailed: ['worker 启动失败。', 'The worker failed to start.'],
     cleanupFailed: ['清理节点上的 worker 失败。', 'Cleanup on the node failed.'],
-    confirmRemove: ['删除这个部署？节点上的 worker 会被移除。', 'Delete this deployment? The worker is removed from the node.']
+    confirmRemove: ['删除这个部署？节点上的 worker 会被移除。', 'Delete this deployment? The worker is removed from the node.'],
+    openDistributed: ['打开 Distributed 控制面板', 'Open the Distributed panel'],
+    missingDistributed: ['ComfyUI-Distributed 未加载。', 'ComfyUI-Distributed is not loaded.']
   }
   const t = (key) => words[key][zh ? 0 : 1]
   const codes = {
@@ -104,6 +106,7 @@
     .vos-compute .row { display: flex; gap: .4rem; align-items: center; }
     .vos-compute .error { color: #e05c5c; }
     .vos-compute .ok { color: #4caf50; }
+    .vos-compute .footer { display: flex; justify-content: flex-end; padding-top: .2rem; }
     .vos-dialog { padding: 0; width: min(760px, 92vw); max-height: 86vh; overflow: auto; border-radius: 12px;
       color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b); border: 1px solid var(--border-color, #484e5b); }
     .vos-dialog::backdrop { background: #0007; }
@@ -239,6 +242,25 @@
     deployments.box.append(deploymentsTable)
 
     panel.append(status, error, connection.box, workers.box, deployments.box)
+
+    const footer = document.createElement('div')
+    footer.className = 'footer'
+    const distributed = document.createElement('button')
+    distributed.type = 'button'
+    distributed.textContent = t('openDistributed')
+    distributed.onclick = () => {
+      const tabs = distributedTabs()
+      if (!tabs?.sidebarTabs?.some((tab) => tab.id === 'distributed')) {
+        error.textContent = t('missingDistributed')
+        return
+      }
+      error.textContent = ''
+      dialog.close()
+      // Set the active tab rather than toggling it, which would close an open one.
+      tabs.activeSidebarTabId = 'distributed'
+    }
+    footer.append(distributed)
+    panel.append(footer)
 
     const run = (action) => action().then(load).catch((exc) => { error.textContent = exc.message })
 
@@ -407,6 +429,11 @@
   let dialog
   let loadPanel
 
+  function distributedTabs() {
+    const exposed = window.comfyAPI?.app?.app?.extensionManager?.sidebarTab
+    return typeof exposed?.toggleSidebarTab === 'function' ? exposed : exposed?.value
+  }
+
   function openDialog() {
     if (!dialog) {
       dialog = document.createElement('dialog')
@@ -444,7 +471,7 @@
       if (manager?.registerSidebarTab) {
         manager.registerSidebarTab({
           id: 'vos-compute',
-          icon: 'pi pi-server',
+          icon: 'pi pi-cloud-upload',
           title: t('title'),
           tooltip: t('title'),
           type: 'custom',
