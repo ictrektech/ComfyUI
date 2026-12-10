@@ -380,6 +380,9 @@ class Gateway:
             if device in {"cuda", "l4t"}:
                 groups.update(cuda_device_groups())
             flags = ["--cpu"] if device == "cpu" else []
+            if WORKER:
+                # Workers answer direct browser requests from another app's editor, which needs CORS.
+                flags.append("--enable-cors-header")
             if device == "l4t":
                 flags += ["--disable-dynamic-vram", "--disable-pinned-memory"]
             worker = Worker(await asyncio.create_subprocess_exec(
@@ -498,6 +501,8 @@ class Gateway:
                 raw = ""
             url = URL(f"http://127.0.0.1:{worker.port}/" + raw, encoded=True).with_query(request.query)
             if request.headers.get("Upgrade", "").lower() == "websocket":
+                if request.match_info["path"] not in {"ws", "api/ws"}:
+                    raise web.HTTPNotFound()
                 return await self.websocket(request, url, worker, login)
             return await self.http_proxy(request, url, path, workspace_scope(login.subject))
         finally:
@@ -537,9 +542,7 @@ class Gateway:
         except aiohttp.ClientError as error:
             raise web.HTTPBadGateway(reason="ComfyUI worker disconnected") from error
 
-    async def websocket(self, request, url, worker, login):
-        if request.match_info["path"] not in {"ws", "api/ws"}:
-            raise web.HTTPNotFound()
+    async def websocket(self, request, url, worker, login=None):
         async with self.http.ws_connect(url, max_msg_size=64 * 1024**2, heartbeat=30) as upstream:
             ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024**2)
             await ws.prepare(request)
@@ -557,7 +560,10 @@ class Gateway:
                     await asyncio.sleep(15)
                     await self.revalidate(login)
 
-            tasks = [asyncio.create_task(coro) for coro in (relay(ws, upstream), relay(upstream, ws), check_login())]
+            coros = [relay(ws, upstream), relay(upstream, ws)]
+            if login is not None:
+                coros.append(check_login())
+            tasks = [asyncio.create_task(coro) for coro in coros]
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -741,6 +747,21 @@ def add_compute(app, gateway):
         scheduler.install(app, transfers, scheduler.Executions(DATA / "scheduler", local, select_weights),
                           models, os.environ.get(scheduler.CHANNEL_ENV, ""), worker_manifest,
                           (WORKER or {}).get("drive_token", ""))
+
+        async def worker_api(request):
+            """Plain ComfyUI API at the container root, so a distributed worker can call /prompt, /interrupt and /ws."""
+            worker = await gateway.pinned()
+            try:
+                raw = request.rel_url.raw_path.lstrip("/")
+                url = URL(f"http://127.0.0.1:{worker.port}/" + raw, encoded=True).with_query(request.query)
+                if request.headers.get("Upgrade", "").lower() == "websocket":
+                    return await gateway.websocket(request, url, worker)
+                return await gateway.http_proxy(request, url, raw, "")
+            finally:
+                worker.inflight -= 1
+                worker.touched = time.monotonic()
+
+        app.router.add_route("*", "/{path:.*}", worker_api)
         return
 
     async def require_admin(request):
