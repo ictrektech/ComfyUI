@@ -1,10 +1,9 @@
-// Compute node management for the ComfyUI sidebar, opened as a dialog.
+// Node deployment panel for the ComfyUI sidebar, opened as a dialog.
 (() => {
   const base = '/app/com.ictrek.comfyui/'
   const zh = /^zh(?:[-_]|$)/i.test(navigator.language)
   const words = {
-    title: ['计算节点', 'Compute nodes'],
-    manage: ['节点管理', 'Node management'],
+    title: ['节点部署', 'Node deployment'],
     close: ['关闭', 'Close'],
     loading: ['加载中…', 'Loading…'],
     saving: ['正在保存…', 'Saving…'],
@@ -412,10 +411,10 @@
     if (!dialog) {
       dialog = document.createElement('dialog')
       dialog.className = 'vos-dialog'
-      dialog.setAttribute('aria-label', t('manage'))
+      dialog.setAttribute('aria-label', t('title'))
       const header = document.createElement('header')
       const title = document.createElement('h2')
-      title.textContent = t('manage')
+      title.textContent = t('title')
       const close = document.createElement('button')
       close.type = 'button'
       close.textContent = '✕'
