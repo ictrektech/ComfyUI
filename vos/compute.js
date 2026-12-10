@@ -298,9 +298,23 @@
       }
     }
 
+    // A deployment the control plane is still working on becomes running or stopped seconds later.
+    let follow
+    function followChanges(items) {
+      clearTimeout(follow)
+      const changing = items.some((item) => item.weight_reconfiguring
+        || ['pending', 'stopping', 'deleting'].includes(item.state))
+      if (!changing) return
+      follow = setTimeout(() => {
+        if (!dialog?.open) return
+        loadRows().catch((exc) => { error.textContent = exc.message })
+      }, 5000)
+    }
+
     function drawDeployments(items) {
       deploymentsBody.replaceChildren()
       deployments.label.nodeValue = `${t('deployments')} (${items.length})`
+      followChanges(items)
       if (!items.length) {
         emptyRow(deploymentsBody, t('emptyDeployments'), 4)
         return
