@@ -249,7 +249,7 @@
     distributed.type = 'button'
     distributed.textContent = t('openDistributed')
     distributed.onclick = () => {
-      const tabs = distributedTabs()
+      const tabs = sidebarTabStore()
       if (!tabs?.sidebarTabs?.some((tab) => tab.id === 'distributed')) {
         error.textContent = t('missingDistributed')
         return
@@ -443,7 +443,9 @@
   let dialog
   let loadPanel
 
-  function distributedTabs() {
+  // The sidebar tab store, reached through extensionManager. Its registerSidebarTab takes the tab
+  // options; extensionManager.registerSidebarTab forwards only the tab and drops them.
+  function sidebarTabStore() {
     const exposed = window.comfyAPI?.app?.app?.extensionManager?.sidebarTab
     return typeof exposed?.toggleSidebarTab === 'function' ? exposed : exposed?.value
   }
@@ -483,7 +485,7 @@
     for (let i = 0; i < 120; i++) {
       const manager = window.comfyAPI?.app?.app?.extensionManager
       if (manager?.registerSidebarTab) {
-        manager.registerSidebarTab({
+        const tab = {
           id: 'vos-compute',
           icon: 'pi pi-cloud-upload',
           title: t('title'),
@@ -491,7 +493,10 @@
           type: 'custom',
           onToggle: () => { openDialog(); return true },
           render: draw
-        })
+        }
+        const tabs = sidebarTabStore()
+        if (tabs?.registerSidebarTab) tabs.registerSidebarTab(tab, { prepend: true })
+        else manager.registerSidebarTab(tab)
         return
       }
       await new Promise((resolve) => setTimeout(resolve, 250))
