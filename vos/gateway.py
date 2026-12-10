@@ -49,8 +49,12 @@ SLOTS = max(1, min(4, int(os.getenv("COMFYUI_MAX_WORKERS", "1"))))
 PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
 # A worker posts its results and heartbeats to these paths; the scope in the URL stands in for the session.
 CALLBACK_PATHS = ("distributed/job_complete", "distributed/heartbeat")
+# Deployments the gateway adds to the distributed pack's worker list, so nobody types a node address.
+MANAGED_WORKER = "vsp-"
 IDLE = 600
 STARTUP_TIMEOUT = 180
+# asyncio keeps only a weak reference to a task, so a fire-and-forget sync must be held here.
+BACKGROUND = set()
 
 
 SCHEDULER_FILE = DATA / "scheduler.json"
@@ -96,6 +100,10 @@ HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-author
 
 def workspace_scope(subject):
     return hashlib.sha256(("comfyui-workspace:" + subject).encode()).hexdigest()[:32]
+
+
+def distributed_config(workspace):
+    return workspace / "custom_nodes" / "ComfyUI-Distributed" / "gpu_config.json"
 
 
 def cuda_device_groups():
@@ -310,7 +318,7 @@ class Gateway:
             stamp_file.write_text(stamp)
             os.chown(stamp_file, uid, uid)
         # ComfyUI-Distributed posts worker results here, so the compute node must be able to reach it.
-        config = nodes / "ComfyUI-Distributed" / "gpu_config.json"
+        config = distributed_config(workspace)
         if origin and config.parent.is_dir():
             settings = json.loads(config.read_text()) if config.exists() else {}
             settings.setdefault("master", {})["host"] = f"{origin}/editor/workspace/{workspace_scope(subject)}"
@@ -318,6 +326,47 @@ class Gateway:
             os.chmod(config, 0o600)
             os.chown(config, uid, uid)
         return nodes
+
+    async def distributed_workers(self, subject):
+        """Point the pack's worker list at this application's running deployments.
+
+        The pack rewrites the whole file on every save, so this runs on each editor open and panel
+        refresh to put the entries back. A worker keeps its own enabled flag, and a deployment that
+        is gone loses its entry. Best effort: the editor works without it.
+        """
+        try:
+            workspace, uid = self.workspace(subject)
+            config = distributed_config(workspace)
+            if not config.is_file():
+                return
+            client = scheduler_client()
+            async with client.session() as session:
+                rows = await client.placements(session, APP)
+            settings = json.loads(config.read_text())
+            known = {worker.get("id"): worker for worker in settings.get("workers") or [] if isinstance(worker, dict)}
+            workers = [worker for worker_id, worker in known.items()
+                       if not str(worker_id or "").startswith(MANAGED_WORKER)]
+            typed = {(worker.get("host"), worker.get("port")) for worker in workers}
+            for row in rows:
+                address = urlsplit(row["endpoint"])
+                if not address.hostname or not address.port or (address.hostname, address.port) in typed:
+                    continue
+                worker_id = MANAGED_WORKER + row["deployment_id"]
+                workers.append({"id": worker_id, "name": row["node_name"], "host": address.hostname,
+                                "port": address.port, "cuda_device": 0,
+                                "enabled": (known.get(worker_id) or {}).get("enabled", True),
+                                "extra_args": "", "type": "remote"})
+            if workers == settings.get("workers"):
+                return
+            settings["workers"] = workers
+            pending = config.with_name(config.name + ".tmp")
+            pending.write_text(json.dumps(settings, indent=2))
+            os.chmod(pending, 0o600)
+            os.chown(pending, uid, uid)
+            os.replace(pending, config)
+        except (web.HTTPServiceUnavailable, scheduler.Rejected, aiohttp.ClientError, TimeoutError,
+                OSError, TypeError, ValueError):
+            return
 
     async def stop(self, worker):
         if worker.process.returncode is not None:
@@ -426,6 +475,9 @@ class Gateway:
         login = await self.authenticate(request)
         self.origins[login.subject] = self.master_origin(request)
         await self.wait_worker(login)
+        task = asyncio.create_task(self.distributed_workers(login.subject))
+        BACKGROUND.add(task)
+        task.add_done_callback(BACKGROUND.discard)
         return web.json_response({"editor_path": f"{EDITOR}workspace/{workspace_scope(login.subject)}/"},
                                  headers={"Cache-Control": "no-store"})
 
@@ -696,7 +748,6 @@ def refresh_worker_weights(copied):
         logging.getLogger(__name__).debug("Shared ComfyUI model index is unavailable")
 
 
-
 def shared_manifest_files(entry, files):
     source = (SHARED / shared_relative(entry)).resolve(strict=True)
     if not source.is_relative_to(SHARED.resolve()) or not 1 <= len(files) <= 32:
@@ -830,7 +881,7 @@ def add_compute(app, gateway):
             return web.json_response({"code": "INVALID_RESPONSE"}, status=502)
 
     async def compute_nodes(request):
-        await require_admin(request)
+        login = await require_admin(request)
 
         async def action(client, session):
             nodes, deployments = await asyncio.gather(client.nodes(session, APP), client.deployments(session, APP))
@@ -846,7 +897,9 @@ def add_compute(app, gateway):
                     continue
             return {"nodes": nodes, "deployments": deployments}
 
-        return await forwarded(action)
+        response = await forwarded(action)
+        await gateway.distributed_workers(login.subject)
+        return response
 
     async def compute_deploy(request):
         await require_admin(request)

@@ -529,3 +529,55 @@ def test_bundled_nodes_keeps_the_worker_list(tmp_path, monkeypatch):
         assert json.loads(config.read_text())["workers"] == [{"id": "kept"}]
     finally:
         gateway.VOS = original
+
+
+async def test_distributed_workers_follow_running_deployments(tmp_path, monkeypatch):
+    # A deployment keeps its port across recreation, so the entry follows the control plane instead.
+    setup = await build()
+    CONTROL["endpoint"] = "http://10.0.0.9:42967"
+    workspace = tmp_path / "workspace"
+    config = gateway.distributed_config(workspace)
+    config.parent.mkdir(parents=True)
+    managed = gateway.MANAGED_WORKER
+    config.write_text(json.dumps({
+        "master": {"host": "http://10.0.0.9:1182/app/com.ictrek.comfyui/editor/workspace/scope"},
+        "workers": [{"id": "typed", "name": "typed", "host": "10.0.0.7", "port": 8188, "enabled": True},
+                    {"id": managed + DEPLOYMENT, "name": "old", "host": "10.0.0.9", "port": 42209,
+                     "enabled": False},
+                    {"id": managed + "c" * 32, "name": "gone", "host": "10.0.0.9", "port": 1, "enabled": True}]}))
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    monkeypatch.setattr(gateway.Gateway, "workspace", lambda self, subject: (workspace, os.getuid()))
+    try:
+        await gateway.Gateway.distributed_workers(gateway.Gateway.__new__(gateway.Gateway), "subject")
+    finally:
+        await close(setup)
+        CONTROL["endpoint"] = DRIVE_URL
+    workers = json.loads(config.read_text())["workers"]
+    assert [worker["id"] for worker in workers] == ["typed", managed + DEPLOYMENT]
+    assert (workers[1]["name"], workers[1]["host"], workers[1]["port"]) == ("gpu", "10.0.0.9", 42967)
+    assert workers[1]["type"] == "remote"
+    assert workers[1]["enabled"] is False
+
+
+async def test_distributed_workers_skip_a_workspace_without_the_pack(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(gateway.Gateway, "workspace", lambda self, subject: (workspace, os.getuid()))
+    await gateway.Gateway.distributed_workers(gateway.Gateway.__new__(gateway.Gateway), "subject")
+    assert not gateway.distributed_config(workspace).exists()
+
+
+async def test_the_panel_refresh_syncs_the_distributed_worker_list(monkeypatch):
+    seen = []
+
+    async def record(_self, subject):
+        seen.append(subject)
+
+    monkeypatch.setattr(gateway.Gateway, "distributed_workers", record)
+    setup = await build()
+    try:
+        status, _ = await call(setup, "get", "/nodes")
+    finally:
+        await close(setup)
+    assert status == 200
+    assert seen == ["subject"]
