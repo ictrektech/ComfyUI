@@ -16,6 +16,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -46,6 +47,8 @@ SLOTS = max(1, min(4, int(os.getenv("COMFYUI_MAX_WORKERS", "1"))))
 # Vendored packs that load even though custom nodes are disabled. A true value means the pack writes
 # next to its code, so each user gets a writable copy instead of a link into the read-only image.
 PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
+# A worker posts its results and heartbeats to these paths; the scope in the URL stands in for the session.
+CALLBACK_PATHS = ("distributed/job_complete", "distributed/heartbeat")
 IDLE = 600
 STARTUP_TIMEOUT = 180
 
@@ -418,9 +421,26 @@ class Gateway:
         if request.headers.get("Sec-Fetch-Site") != "same-origin":
             raise web.HTTPForbidden()
         login = await self.authenticate(request)
+        self.origins[login.subject] = self.master_origin(request)
         await self.wait_worker(login)
         return web.json_response({"editor_path": f"{EDITOR}workspace/{workspace_scope(login.subject)}/"},
                                  headers={"Cache-Control": "no-store"})
+
+    @staticmethod
+    def master_origin(request):
+        """The address a compute node calls back on: the platform's internal gateway over plain HTTP.
+
+        The public entrypoint uses a self-signed certificate, which an aiohttp client cannot verify.
+        The port comes from the platform's own gateway URL; 1182 is the documented default.
+        """
+        forwarded = request.headers.get("X-Forwarded-Host") or request.host
+        port = urlsplit(USERINFO).port or 1182
+        return f"http://{forwarded.rsplit(':', 1)[0]}:{port}{BASE}".rstrip("/")
+
+    def distributed_callback(self, scope):
+        """Resolve a ComfyUI-Distributed result post from its workspace scope; the unguessable scope replaces the session."""
+        return next((Login(subject, "", float("inf")) for subject in self.workers
+                     if workspace_scope(subject) == scope), None)
 
     async def model_downloads(self, request):
         site = request.headers.get("Sec-Fetch-Site")
@@ -453,13 +473,17 @@ class Gateway:
         if request.method not in {"GET", "HEAD"} and COOKIE in request.cookies and "Authorization" not in request.headers:
             if request.headers.get("Sec-Fetch-Site") != "same-origin":
                 raise web.HTTPForbidden()
-        try:
-            login = await self.authenticate(request)
-        except web.HTTPUnauthorized:
-            if path == "index.html":
-                raise web.HTTPFound(BASE)
-            raise
         scope = request.match_info.get("scope")
+        login = None
+        if scope is not None and path in CALLBACK_PATHS:
+            login = self.distributed_callback(scope)
+        if login is None:
+            try:
+                login = await self.authenticate(request)
+            except web.HTTPUnauthorized:
+                if path == "index.html":
+                    raise web.HTTPFound(BASE)
+                raise
         if ((scope is not None and scope != workspace_scope(login.subject))
                 or (scope is None and "Authorization" not in request.headers)):
             if path == "index.html":

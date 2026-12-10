@@ -397,6 +397,14 @@ async def test_model_reader_runs_in_the_shared_mount_group():
         gateway.SHARED = original
 
 
+def test_master_origin_uses_the_internal_gateway_port_of_the_forwarded_host():
+    # The public entrypoint is self-signed, so a node cannot POST its results there.
+    request = type("Request", (), {
+        "headers": {"X-Forwarded-Host": "10.0.0.9:1180"}, "host": "127.0.0.1:8188",
+    })()
+    assert gateway.Gateway.master_origin(request) == (
+        f"http://10.0.0.9:{gateway.urlsplit(gateway.USERINFO).port}/app/com.ictrek.comfyui")
+
 
 def test_bundled_nodes_points_the_distributed_master_at_the_editor_scope(tmp_path, monkeypatch):
     vendor = tmp_path / "vendor"
@@ -421,6 +429,75 @@ def test_bundled_nodes_points_the_distributed_master_at_the_editor_scope(tmp_pat
         + gateway.workspace_scope("user@example"))
     assert settings["workers"] == [{"id": "kept"}]
 
+
+def test_distributed_callback_matches_a_running_workspace_scope():
+    instance = gateway.Gateway.__new__(gateway.Gateway)
+    instance.workers = {"user@example": object()}
+    login = instance.distributed_callback(gateway.workspace_scope("user@example"))
+    assert login.subject == "user@example"
+    assert instance.distributed_callback("0" * 32) is None
+
+
+async def test_distributed_result_post_reaches_the_editor_worker(monkeypatch):
+    # A worker on another machine posts its images to the scope URL in its own
+    # configuration, without a session or a bearer token.
+    received = {}
+
+    async def worker_api(request):
+        received["path"] = request.path
+        received["body"] = await request.text()
+        return web.json_response({"status": "success"})
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_api)
+    server = TestServer(application)
+    await server.start_server()
+
+    created = {}
+    original_init = gateway.Gateway.__init__
+
+    def init(self):
+        original_init(self)
+        created["gateway"] = self
+
+    async def no_ready(_self, _worker):
+        return None
+
+    async def unauthorized(_self, _request):
+        raise web.HTTPUnauthorized()
+
+    async def no_refresh(_self, _http):
+        return None
+
+    async def no_stop(_self, _worker):
+        return None
+
+    monkeypatch.setattr(gateway.Gateway, "__init__", init)
+    monkeypatch.setattr(gateway.Gateway, "ready", no_ready)
+    monkeypatch.setattr(gateway.Gateway, "authenticate", unauthorized)
+    monkeypatch.setattr(gateway.Downloads, "refresh", no_refresh)
+    monkeypatch.setattr(gateway.Gateway, "stop", no_stop)
+    client = TestClient(TestServer(gateway.app()))
+    await client.start_server()
+    try:
+        scope = gateway.workspace_scope("subject")
+        created["gateway"].workers["subject"] = type("Worker", (), {
+            "port": server.port, "inflight": 0, "touched": 0.0, "ready": True,
+            "process": type("Process", (), {"returncode": None})()})()
+        response = await client.post(f"{gateway.EDITOR}workspace/{scope}/distributed/job_complete",
+                                     data=b'{"image": "data"}')
+        assert response.status == 200
+        assert received == {"path": "/distributed/job_complete", "body": '{"image": "data"}'}
+        stranger = await client.post(f"{gateway.EDITOR}workspace/{'0' * 32}/distributed/job_complete",
+                                     data=b"{}")
+        assert stranger.status == 401
+        # The scope is a capability for results only: the rest of the pack's API needs a session.
+        admin_call = await client.post(
+            f"{gateway.EDITOR}workspace/{scope}/distributed/config/delete_worker", data=b'{"worker_id": "x"}')
+        assert admin_call.status == 401
+    finally:
+        await client.close()
+        await server.close()
 
 
 def test_bundled_nodes_keeps_the_worker_list(tmp_path, monkeypatch):
