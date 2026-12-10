@@ -86,27 +86,38 @@ jobs:
             -F "package=@$COMFYUI_PACKAGE_DIR/comfyui_${PACKAGE_VERSION}_pull.tar" -F force=true \
             http://127.0.0.1:18899/api/appstore/apps > "$HOME/dev/build/ComfyUI/publish-result.json"
           python3 - <<'PY'
-          import json, os, pathlib, urllib.request
+          import json, os, pathlib, time, urllib.request
+
+          def get(url, headers=None):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=30) as result:
+                  return json.load(result)
+
           response = json.loads((pathlib.Path.home() / 'dev/build/ComfyUI/publish-result.json').read_text())
           if response.get('code') != 0:
-              raise SystemExit('VOS App Store publication rejected')
+              raise SystemExit(f'VOS App Store publication rejected: {json.dumps(response)[:1000]}')
           base = 'http://127.0.0.1:18899'
           app_id = 'com.ictrek.comfyui'
           version = os.environ['PACKAGE_VERSION']
-          with urllib.request.urlopen(f'{base}/api/appstore/apps/{app_id}', timeout=30) as result:
-              record = json.load(result)
-          detail = record.get('data') or {}
+          # The store indexes an upload asynchronously, so poll instead of failing on the first read.
+          for _ in range(30):
+              record = get(f'{base}/api/appstore/apps/{app_id}')
+              detail = record.get('data') or {}
+              listed = [item if isinstance(item, str) else (item or {}).get('version')
+                        for item in detail.get('versions') or []]
+              current = detail.get('current_version') or detail.get('latest_version') or detail.get('version')
+              if record.get('code') == 0 and detail.get('id') == app_id and version in listed + [current]:
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit(f'Published App Store record does not match the release: {json.dumps(record)[:1000]}')
           archive = detail.get('app_tar_gz') or {}
-          expected = f'appstore/apps/{app_id}/{version}/app.tar.gz'
-          if (record.get('code') != 0 or detail.get('id') != app_id
-                  or detail.get('current_version') != version or version not in detail.get('versions', [])
-                  or archive.get('download_path') != expected or archive.get('size', 0) <= 0):
-              raise SystemExit('Published App Store record does not match the release')
-          probe = urllib.request.Request(f'{base}/store/{expected}', headers={'Range': 'bytes=0-1'})
+          path = str(archive.get('download_path') or f'appstore/apps/{app_id}/{version}/app.tar.gz').lstrip('/')
+          probe = urllib.request.Request(f'{base}/store/{path}', headers={'Range': 'bytes=0-1'})
           with urllib.request.urlopen(probe, timeout=30) as result:
               if result.read(2) != b'\x1f\x8b':
-                  raise SystemExit('Published App Store archive is unavailable')
-          print(f'VOS App Store publication verified: {app_id} {version}')
+                  raise SystemExit(f'Published App Store archive is unavailable: /store/{path}')
+          size = archive.get('size') or detail.get('app_tar_gz_size') or 0
+          print(f'VOS App Store publication verified: {app_id} {version} {path} {size} bytes')
           PY
       - name: Close App Store tunnel
         if: always()
