@@ -13,6 +13,7 @@ x-comfyui-env: &comfyui-env
 
 x-comfyui: &comfyui
   restart: unless-stopped
+  pull_policy: missing
   init: true
   stop_grace_period: 30s
   security_opt: ["no-new-privileges:true"]

@@ -1,5 +1,13 @@
 # ComfyUI `__APP_VERSION__`
 
+## Offline startup
+
+Once installation has completed and the images are present locally, booting or restarting the app offline reuses those images, and the platform stops contacting the external registry.
+
+Whether the app starts is still decided by the platform's external-resource readiness gate: containers start only after the app storage space and other required resources are ready and the platform has created the `/var/run/vos/apps/com.ictrek.comfyui` runtime directory. The app package does not create that directory itself and does not disable the gate, so data is not written to the system disk before the storage volume is mounted. Local dependencies such as V-Scheduler and the shared model directory must still be ready, and the target images must be prepared before first installation or an upgrade.
+
+This startup behavior does not change ComfyUI API paths, authentication, requests, or responses.
+
 Keep app storage when upgrading and explicitly select the matching canonical Profile. `amd` → `amd-cuda`, `amd-without-cuda` → `amd-cpu`, `arm` → `arm-cuda`, `arm-without-cuda` → `arm-cpu`, `l4t` → `jetson-orin`, `thor-spark` → `jetson-thor`. On a device that reports DGX Spark, select `dgx-spark` for the old `thor-spark`. Provide the new `profiles` explicitly for API upgrades. Select the matching old Profile on rollback. Application APIs stay the same.
 
 A node-based editor for local image and video workflows on VOS. Select one profile for your hardware: AMD64 CPU or CUDA, ARM64 CPU or CUDA, Jetson Orin / L4T, or Thor / DGX Spark. CPU mode is intended for lightweight workflows; large models generally need a GPU.
