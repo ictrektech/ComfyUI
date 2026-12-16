@@ -105,6 +105,69 @@ def _sd15(capabilities=("txt2img",)):
                      "runtime": {"defaults": {"width": 512, "height": 512, "steps": 20, "cfg_scale": 7.0, "sampler": "euler_a"}}}}
 
 
+def test_model_catalog_includes_variants_and_lists_ready_first(monkeypatch):
+    models = [
+        {
+            "key": "sd15",
+            "status": "missing",
+            "capabilities": ["txt2img", "img2img"],
+            "variants": [
+                {"key": "sd15", "id": "q8_0", "status": "ready", "capabilities": ["txt2img", "img2img"]},
+                {"key": "sd15", "id": "q4_0", "status": "missing", "capabilities": ["txt2img", "img2img"]},
+            ],
+        },
+        {"key": "sd-turbo", "status": "ready", "capabilities": ["txt2img", "img2img"]},
+        {"key": "video-model", "status": "ready", "capabilities": ["txt2vid"]},
+    ]
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(models).encode()
+
+    monkeypatch.setattr(nodes_image_studio, "CATALOG_TTL_SECONDS", 0)
+    monkeypatch.setattr(nodes_image_studio.urllib.request, "urlopen", lambda request, timeout: Response())
+
+    assert set(nodes_image_studio.model_catalog()) == {"sd15", "sd15@q8_0", "sd15@q4_0", "sd-turbo", "video-model"}
+    assert nodes_image_studio.model_keys() == ["sd15@q8_0", "sd-turbo", "sd15", "sd15@q4_0"]
+
+
+def test_variant_option_sets_model_key_and_variant(monkeypatch):
+    catalog = {"sd15@q8_0": {
+        "key": "sd15", "id": "q8_0", "capabilities": ["txt2img"],
+        "runtime": {"defaults": {"width": 512, "height": 512, "steps": 20, "cfg_scale": 7.0, "sampler": "euler_a"}},
+    }}
+    sessions = _install(monkeypatch, catalog=catalog)
+
+    asyncio.run(_execute(model_key="sd15@q8_0"))
+
+    payload = sessions[0].payloads[0]
+    assert payload["model_key"] == "sd15"
+    assert payload["model_variant"] == "q8_0"
+    for field in ("width", "height", "steps", "cfg_scale", "sampler"):
+        assert field not in payload
+
+
+def test_model_variant_input_resolves_variant_catalog(monkeypatch):
+    catalog = {"sd15@q8_0": {
+        "key": "sd15", "id": "q8_0", "capabilities": ["txt2img"],
+        "runtime": {"defaults": {"width": 512, "height": 512, "steps": 20, "cfg_scale": 7.0, "sampler": "euler_a"}},
+    }}
+    sessions = _install(monkeypatch, catalog=catalog)
+
+    asyncio.run(_execute(model_key="sd15", model_variant="q8_0"))
+
+    payload = sessions[0].payloads[0]
+    assert payload["model_key"] == "sd15"
+    assert payload["model_variant"] == "q8_0"
+    assert "width" not in payload
+
+
 def test_success_returns_three_channel_image_and_encodes_names(monkeypatch):
     sessions = _install(monkeypatch)
     monkeypatch.setattr(nodes_image_studio, "VOS_SUB", "用户@example.com")

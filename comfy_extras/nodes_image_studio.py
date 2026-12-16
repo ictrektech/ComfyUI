@@ -12,7 +12,6 @@ import os
 import random
 import time
 import urllib.request
-from functools import lru_cache
 from io import BytesIO
 from urllib.parse import quote
 
@@ -49,22 +48,44 @@ PRIORITIES = ["background", "interactive", "high"]
 WIDGET_DEFAULTS = {"width": 512, "height": 512, "steps": 4, "cfg_scale": 1.0, "sampler": "euler_a"}
 
 
-@lru_cache(maxsize=1)
+CATALOG_TTL_SECONDS = 5
+_catalog_cache = (0.0, {})
+
+
 def model_catalog():
-    """Ready Image Studio models keyed by model_key; empty when unreachable."""
+    """Image Studio models keyed by model_key option; empty when unreachable.
+
+    Variant entries use ``key@variant`` so the node can select a downloaded
+    variant even when the base model has no files of its own.
+    """
+    global _catalog_cache
+    now = time.monotonic()
+    if now - _catalog_cache[0] < CATALOG_TTL_SECONDS:
+        return _catalog_cache[1]
     try:
         request = urllib.request.Request(API_URL + "/api/v1/models", headers=api_headers())
         with urllib.request.urlopen(request, timeout=2) as response:
             models = json.loads(response.read())
     except (OSError, ValueError):
+        _catalog_cache = (now, {})
         return {}
-    return {model["key"]: model for model in models
-            if isinstance(model, dict) and model.get("key") and model.get("status") == "ready"}
+    catalog = {}
+    for model in models:
+        if not isinstance(model, dict) or not model.get("key"):
+            continue
+        catalog[model["key"]] = model
+        for variant in model.get("variants") or []:
+            if isinstance(variant, dict) and variant.get("id"):
+                catalog[f"{model['key']}@{variant['id']}"] = variant
+    _catalog_cache = (now, catalog)
+    return catalog
 
 
 def model_keys():
-    keys = [key for key, model in model_catalog().items()
-            if {"txt2img", "img2img"} & set(model.get("capabilities") or [])]
+    entries = [(key, model) for key, model in model_catalog().items()
+               if {"txt2img", "img2img"} & set(model.get("capabilities") or [])]
+    keys = ([key for key, model in entries if model.get("status") == "ready"]
+            + [key for key, model in entries if model.get("status") != "ready"])
     return keys or FALLBACK_MODEL_KEYS
 
 
@@ -185,7 +206,11 @@ class ImageStudioGenerate(io.ComfyNode):
                       negative_prompt, model_variant, sampler, scheduler, clip_skip, hires, hires_scale,
                       hires_steps, hires_denoising_strength, priority, extra_params,
                       init_image=None, strength=0.75, img_cfg_scale=0.0):
-        model = model_catalog().get(model_key) or {}
+        base_key, _, option_variant = model_key.partition("@")
+        if option_variant:
+            model_variant = option_variant
+        catalog = model_catalog()
+        model = catalog.get(f"{base_key}@{model_variant}" if model_variant else base_key) or catalog.get(model_key) or {}
         if init_image is not None and model and not reference_supported(model):
             raise ValueError(f"Image Studio model {model_key} does not accept a reference image")
         if seed < 0:
@@ -193,7 +218,7 @@ class ImageStudioGenerate(io.ComfyNode):
         payload = {
             "prompt": prompt,
             "negative_prompt": negative_prompt,
-            "model_key": model_key,
+            "model_key": base_key,
             "model_variant": model_variant,
             "width": width,
             "height": height,
