@@ -11,6 +11,8 @@ from pathlib import Path
 PINNED = "1.58.5"
 DISPATCHER = "missingModelMetadata-DdJ7s-5P.js"
 SCANNER = "missingModelScan-C_pOtMoV.js"
+WIDGET_SELECT = "WidgetSelect-BiVAzD8P.js"
+TREE_UTIL = "treeUtil-DQP-z4_o.js"
 
 # 1.58.5 renders the vertical sidebar rail from this fixed allow-list, so a tab
 # registered by vos/compute.js through extensionManager.registerSidebarTab() is
@@ -32,6 +34,53 @@ DOWNLOADABLE_PATCHED = (
 )
 SCAN_COMBO = "function scanComboWidget(e,t,n,r){let i=e.valueWidget.value;if(typeof i!=\x60string\x60||!i.trim()||!isModelFileName(i))return null;"
 DIFFUSERS_DIRECTORY = "isAssetSupported:a,name:i,directory:n?.(e.nodeType)"
+
+WIDGET_OPTIONS = (
+    "let O=h(()=>(r.value,resolveValues(_.value?.values).map(({rawValue:e,value:t})"
+    "=>({label:getOptionLabel(t),rawValue:e,value:t})))),"
+)
+WIDGET_OPTIONS_PATCHED = (
+    "let O=h(()=>{let d=_.value?.disabledValues;return(r.value,resolveValues(_.value?.values)"
+    ".map(({rawValue:e,value:t})=>({label:getOptionLabel(t),rawValue:e,value:t,"
+    "disabled:typeof d===`function`?!!d(t):Array.isArray(d)?d.includes(t):"
+    "d instanceof Set?d.has(t):!1})))}),"
+)
+WIDGET_SELECT_OPTION = "function selectOption(e){e&&(t.value=e.rawValue,"
+WIDGET_SELECT_OPTION_PATCHED = "function selectOption(e){e&&!e.disabled&&(t.value=e.rawValue,"
+WIDGET_OPTION_ITEM = (
+    'y(b(ie),{value:e,"text-value":e.label,class:f(b(U)(`flex h-8 w-full cursor-pointer '
+    'items-center justify-between gap-3 rounded-sm p-2 outline-none select-none`,'
+    '`hover:bg-secondary data-highlighted:bg-secondary`,'
+    '`data-[state=checked]:bg-primary/20 data-[state=checked]:hover:bg-primary/20 '
+    'data-[state=checked]:data-highlighted:bg-primary/30`))}'
+)
+WIDGET_OPTION_ITEM_PATCHED = (
+    'y(b(ie),{value:e,"text-value":e.label,disabled:e.disabled,class:f(b(U)(`flex h-8 w-full '
+    'cursor-pointer items-center justify-between gap-3 rounded-sm p-2 outline-none select-none`,'
+    '`hover:bg-secondary data-highlighted:bg-secondary`,'
+    '`data-[state=checked]:bg-primary/20 data-[state=checked]:hover:bg-primary/20 '
+    'data-[state=checked]:data-highlighted:bg-primary/30`,'
+    'e.disabled&&`cursor-not-allowed opacity-40 hover:bg-transparent data-highlighted:bg-transparent`))}'
+)
+COMBO_MENU_ITEM = "i.addItem(t,toContextMenuValue(e,t),r)"
+COMBO_MENU_ITEM_PATCHED = (
+    "i.addItem(t,(d=>typeof d===`function`?d(String(e)):Array.isArray(d)?d.includes(String(e)):"
+    "d instanceof Set?d.has(String(e)):!1)(this.options.disabledValues)"
+    "?{content:t,value:e,disabled:!0}:toContextMenuValue(e,t),r)"
+)
+COMBO_CHANGE = (
+    "tryChangeValue(e,t){let n=this.getValues(t.node),r=toArray(n);t.canvas.last_mouseclick=0;"
+    "let a=(Array.isArray(n)?je(r,this.value):r.indexOf(String(this.value)))+e,o=i(a,0,r.length-1),"
+    "s=Array.isArray(n)?n[o]:o;this.setValue(s,t)}"
+)
+COMBO_CHANGE_PATCHED = (
+    "tryChangeValue(e,t){let n=this.getValues(t.node),r=toArray(n),d=this.options.disabledValues,"
+    "dis=x=>typeof d===`function`?!!d(String(x)):Array.isArray(d)?d.includes(String(x)):"
+    "d instanceof Set?d.has(String(x)):!1;t.canvas.last_mouseclick=0;"
+    "let a=(Array.isArray(n)?je(r,this.value):r.indexOf(String(this.value)))+e;"
+    "for(let k=0;k<r.length;k++){a=i(a,0,r.length-1);let s=Array.isArray(n)?r[a]:a;"
+    "if(!dis(s)){this.setValue(s,t);return}a+=e}}"
+)
 
 
 def apply(source, anchor, replacement, label):
@@ -78,6 +127,15 @@ def main():
             "&&e.definitionWidgetName===\x60model_path\x60))"), "Diffusers widget scanner"),
         (DIFFUSERS_DIRECTORY, DIFFUSERS_DIRECTORY.replace("directory:n?",
             "directory:e.nodeType===\x60DiffusersLoader\x60?\x60diffusers\x60:n?"), "combo widget directory"),
+    ])
+    patch(assets / WIDGET_SELECT, [
+        (WIDGET_OPTIONS, WIDGET_OPTIONS_PATCHED, "disabled combo options"),
+        (WIDGET_SELECT_OPTION, WIDGET_SELECT_OPTION_PATCHED, "ignore disabled combo selection"),
+        (WIDGET_OPTION_ITEM, WIDGET_OPTION_ITEM_PATCHED, "disabled combo option rendering"),
+    ])
+    patch(assets / TREE_UTIL, [
+        (COMBO_MENU_ITEM, COMBO_MENU_ITEM_PATCHED, "disabled canvas combo options"),
+        (COMBO_CHANGE, COMBO_CHANGE_PATCHED, "skip disabled canvas combo options"),
     ])
     # Locate by the prop name, not the anchor: the anchor disappears once patched.
     patch(locate(assets, '"visible-tab-ids":'), [
