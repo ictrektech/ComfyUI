@@ -16,7 +16,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -43,6 +43,7 @@ PROJECTION = Path(os.getenv("COMFYUI_MODEL_INDEX", "/run/comfyui/models"))
 # Only an application instance has a VOS identity service to validate editor sessions against.
 USERINFO = "" if WORKER else os.environ["VOS_USERINFO_URL"]
 HUB = os.getenv("COMFYUI_MODEL_HUB_URL", "http://v-scheduler-model-hub:6005")
+IMAGE_STUDIO = (os.getenv("IMAGE_STUDIO_API_URL") or "http://image-studio-backend:5000").rstrip("/")
 SLOTS = max(1, min(4, int(os.getenv("COMFYUI_MAX_WORKERS", "1"))))
 # Vendored packs that load even though custom nodes are disabled. A true value means the pack writes
 # next to its code, so each user gets a writable copy instead of a link into the read-only image.
@@ -510,6 +511,79 @@ class Gateway:
             return await self.downloads.start(request, owner, self.http)
         return await self.downloads.status(request, owner, self.http)
 
+    async def image_studio_login(self, request):
+        site = request.headers.get("Sec-Fetch-Site")
+        if site not in (None, "same-origin") or (
+            site is None and not request.headers.get("Authorization", "").startswith("Bearer ")
+        ):
+            raise web.HTTPForbidden()
+        return await self.authenticate(request)
+
+    async def image_studio_models(self, request):
+        login = await self.image_studio_login(request)
+        rows = await self.fetch_image_studio_models(login.subject)
+        return web.json_response(image_studio_model_list(rows))
+
+    async def fetch_image_studio_models(self, subject):
+        headers = {"Accept": "application/json"}
+        try:
+            subject.encode("latin-1")
+            headers["X-Vos-Sub"] = subject
+        except UnicodeEncodeError:
+            headers["X-Vos-Sub"] = quote(subject, safe="")
+        try:
+            async with self.http.get(IMAGE_STUDIO + "/api/v1/models", headers=headers, allow_redirects=False,
+                                     timeout=aiohttp.ClientTimeout(total=20)) as response:
+                if response.status >= 400:
+                    raise web.HTTPBadGateway(reason="Image Studio rejected the model list request")
+                rows = await response.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+            raise web.HTTPServiceUnavailable(reason="Image Studio is unavailable") from error
+        if not isinstance(rows, list):
+            raise web.HTTPBadGateway(reason="Image Studio returned an invalid model list")
+        return rows
+
+    async def image_studio_pull(self, request):
+        login = await self.image_studio_login(request)
+        key = request.match_info["key"]
+        variant = request.query.get("variant", "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", key) or (
+                variant and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", variant)):
+            raise web.HTTPBadRequest(reason="invalid model key or variant")
+        rows = await self.fetch_image_studio_models(login.subject)
+        model = next((row for row in rows if isinstance(row, dict) and row.get("key") == key), None)
+        if model is None:
+            raise web.HTTPNotFound(reason="model not found")
+        name = model.get("name") or key
+        if variant:
+            model = next((row for row in model.get("variants") or []
+                          if isinstance(row, dict) and row.get("id") == variant), None)
+            if model is None:
+                raise web.HTTPNotFound(reason="model variant not found")
+        if model.get("source") == "v-router":
+            raise web.HTTPConflict(reason="model is served by V-Router")
+        sources = [row for row in model.get("sources") or [] if isinstance(row, dict)
+                   and isinstance(row.get("source"), str) and isinstance(row.get("model_id"), str)]
+        if not sources:
+            raise web.HTTPConflict(reason="model has no download source")
+        submitted = []
+        for spec in sources:
+            payload = {"source": spec["source"], "model_id": spec["model_id"],
+                       "name": name, "force": False, "files": spec.get("files")}
+            try:
+                async with self.http.post(HUB + "/api/v1/models/pull", json=payload, allow_redirects=False,
+                                          timeout=aiohttp.ClientTimeout(total=30)) as response:
+                    if response.status == 409:
+                        submitted.append({"status": "active", "model_id": spec["model_id"]})
+                        continue
+                    if response.status >= 400:
+                        raise web.HTTPBadGateway(reason="V-Scheduler rejected the model download")
+                    body = await response.json()
+            except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+                raise web.HTTPServiceUnavailable(reason="V-Scheduler model hub is unavailable") from error
+            submitted.append({"status": "submitted", "model_id": spec["model_id"], "task": body})
+        return web.json_response({"status": "submitted", "key": key, "variant": variant, "sources": submitted})
+
     async def wait_worker(self, login):
         worker = await self.worker(login)
         try:
@@ -579,6 +653,7 @@ class Gateway:
                         f'<script src="{BASE}storage.js" data-workspace="{scope}"></script>', 1
                     ).replace("</head>", f'<script src="{BASE}bridge.js" defer></script>'
                               f'<script src="{BASE}model-downloads.js"></script>'
+                              f'<script src="{BASE}image-studio-models.js"></script>'
                               f'<script src="{BASE}compute.js"></script></head>', 1)
                     headers.popall("Content-Length", None)
                     headers["Cache-Control"] = "no-store"
@@ -676,6 +751,7 @@ def app():
     app.router.add_get(BASE + "bridge.js", static("bridge.js"))
     app.router.add_get(BASE + "storage.js", static("storage.js"))
     app.router.add_get(BASE + "model-downloads.js", static("model-downloads.js"))
+    app.router.add_get(BASE + "image-studio-models.js", static("image-studio-models.js"))
     app.router.add_get(BASE + "model-sources.json", static("model-sources.json"))
     app.router.add_get(BASE + "guide", static("guide.html"))
     async def specification(request):
@@ -687,6 +763,8 @@ def app():
     app.router.add_post(BASE + "model-downloads", gateway.model_downloads)
     app.router.add_post(BASE + "model-downloads/sources", gateway.model_downloads)
     app.router.add_get(BASE + "model-downloads/{batch:[0-9a-f]{32}}", gateway.model_downloads)
+    app.router.add_get(BASE + "image-studio/models", gateway.image_studio_models)
+    app.router.add_post(BASE + "image-studio/models/{key}/pull", gateway.image_studio_pull)
     app.router.add_route("*", EDITOR + "workspace/{scope:[0-9a-f]{32}}/{path:.*}", gateway.proxy)
     app.router.add_route("*", EDITOR + "{path:.*}", gateway.proxy)
     add_compute(app, gateway)
@@ -772,6 +850,20 @@ def worker_manifest(model_id):
     links = models.catalog_links([entry], SHARED)
     files = {path.relative_to(root).as_posix() for path in links.values() if path.is_file() and path.is_relative_to(root)}
     return {"source": "shared", "model_id": model_id, "files": shared_manifest_files(entry, files)}
+
+
+IMAGE_STUDIO_MODEL_FIELDS = ("key", "id", "name", "description", "family", "capabilities", "source", "status",
+                             "progress", "downloaded_bytes", "total_bytes", "size", "error")
+
+
+def image_studio_model_list(rows):
+    """Keep the fields the model dialog shows, including variant rows."""
+    def item(row):
+        result = {field: row.get(field) for field in IMAGE_STUDIO_MODEL_FIELDS if field in row}
+        if isinstance(row.get("variants"), list):
+            result["variants"] = [item(variant) for variant in row["variants"] if isinstance(variant, dict)]
+        return result
+    return [item(row) for row in rows if isinstance(row, dict)]
 
 
 

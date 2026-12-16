@@ -8,6 +8,8 @@ Comfy Partner Nodes are enabled across the VOS profiles. Local workflows use VOS
 
 In **Issues → Missing Models**, **Download** and **Download All** submit linked Hugging Face or ModelScope model files and standard Diffusers repositories to V-Scheduler. Choose Hugging Face or ModelScope when matching SHA-256 hashes are available. The image bundles the GGUF loaders. Custom nodes can reuse weights with a declared repository link and model directory. The editor refreshes as files become available, keeping the workflow's saved relative paths. The VOS image verifies the download hook against the pinned frontend at build time. Review the hook when upgrading the frontend dependency.
 
+The **Image Studio Generate** node lists ready Image Studio models and downloaded variants; unavailable models remain visible in the dropdown, grayed out and unselectable. Its **Download model** button opens the full Image Studio model list and submits missing models to V-Scheduler Model Hub, matching Image Studio.
+
 In **Node deployment**, deploy a worker to a registered node and start, stop or remove it. The deployment reads weights from the node's V-Scheduler weight source, so no model registration is needed. Running deployments also appear in the ComfyUI-Distributed worker list, so no node address is typed. A source change removes the previous placements from new scheduling while admitted jobs finish. A remote worker uses the device embedded in its Profile image. It reports attempt progress as a normalized `percent` from 0 to 1 and publishes the final workflow output through V-Scheduler. It reports a terminal workflow error after checking that the attempt has left the native queue.
 
 | Profile | Runtime | Feishu sheet |

@@ -44,8 +44,27 @@ PREFIX = "/app/com.ictrek.comfyui/compute"
 CONTROL = {"state": "ok", "requests": []}
 
 
+STUDIO_MODELS = [
+    {"key": "sd-turbo", "name": "SD Turbo", "description": "fast", "family": "sd-turbo",
+     "capabilities": ["txt2img"], "source": "hf", "status": "ready", "size": 860,
+     "sources": [{"source": "hf", "model_id": "stabilityai/sd-turbo", "files": ["sd_turbo.safetensors"]}],
+     "runtime": {"defaults": {"steps": 4}}},
+    {"key": "flux-dev", "name": "Flux Dev", "family": "flux-dev", "capabilities": ["txt2img"],
+     "source": "hf", "status": "missing",
+     "sources": [{"source": "hf", "model_id": "black-forest-labs/FLUX.1-dev", "files": ["flux1-dev.safetensors"]}],
+     "variants": [{"id": "q4", "name": "Q4", "source": "ms", "status": "missing",
+                   "sources": [{"source": "ms", "model_id": "org/flux", "files": ["flux-q4.gguf"]}]}]},
+    {"key": "v-router/foo", "name": "foo", "family": "V-Router", "capabilities": ["txt2img"],
+     "source": "v-router", "status": "ready", "sources": []},
+]
+
+
 async def control(request):
     CONTROL["requests"].append((request.method, request.path, await request.text()))
+    if request.path == "/api/v1/models" and request.headers.get("X-Vos-Sub"):
+        return web.json_response(CONTROL.get("studio_models", STUDIO_MODELS))
+    if request.path == "/api/v1/models/pull" and request.method == "POST":
+        return web.json_response({"task_id": "task-1"})
     if request.path.startswith("/api/v1/models"):
         # The Model Hub is read without the Scheduler credential.
         if request.path.endswith("repository-files"):
@@ -105,8 +124,10 @@ async def build(admin=True):
 
     gateway.SCHEDULER.update(url=f"http://127.0.0.1:{server.port}", token=TOKEN, source="saved")
     gateway.HUB = f"http://127.0.0.1:{server.port}"
+    gateway.IMAGE_STUDIO = f"http://127.0.0.1:{server.port}"
     CONTROL["state"] = "ok"
     CONTROL["requests"].clear()
+    CONTROL.pop("studio_models", None)
 
     async def authenticate(_self, _request):
         return gateway.Login("subject", "token", 0.0, admin=admin)
@@ -129,7 +150,7 @@ async def call(setup, method, path, body=None):
     response = await (request(PREFIX + path, json=body) if body is not None
                       else request(PREFIX + path))
     text = await response.text()
-    return response.status, (json.loads(text) if text.startswith("{") else text)
+    return response.status, (json.loads(text) if text.startswith(("{", "[")) else text)
 
 
 async def test_credential_status_never_returns_the_token():
@@ -581,3 +602,67 @@ async def test_the_panel_refresh_syncs_the_distributed_worker_list(monkeypatch):
         await close(setup)
     assert status == 200
     assert seen == ["subject"]
+
+
+async def image_studio_call(setup, method, path, body=None):
+    request = getattr(setup.client, method)
+    headers = {"Sec-Fetch-Site": "same-origin"}
+    response = await (request(gateway.BASE + "image-studio" + path, json=body, headers=headers)
+                      if body is not None else request(gateway.BASE + "image-studio" + path, headers=headers))
+    text = await response.text()
+    return response.status, (json.loads(text) if text.startswith(("{", "[")) else text)
+
+
+async def test_image_studio_lists_all_models_without_runtime_details():
+    setup = await build()
+    try:
+        status, body = await image_studio_call(setup, "get", "/models")
+        assert status == 200
+        assert [row["key"] for row in body] == ["sd-turbo", "flux-dev", "v-router/foo"]
+        assert body[0]["status"] == "ready"
+        assert "sources" not in body[0] and "runtime" not in body[0]
+        assert body[1]["status"] == "missing" and body[1]["variants"][0]["id"] == "q4"
+        assert "sources" not in body[1]
+    finally:
+        await close(setup)
+
+
+async def test_image_studio_pull_submits_every_source_to_the_model_hub():
+    setup = await build()
+    try:
+        status, body = await image_studio_call(setup, "post", "/models/flux-dev/pull?variant=q4")
+        assert status == 200 and body["status"] == "submitted"
+        sent = [json.loads(text) for method, path, text in CONTROL["requests"]
+                if method == "POST" and path == "/api/v1/models/pull"]
+        assert sent == [{"source": "ms", "model_id": "org/flux", "name": "Flux Dev",
+                         "force": False, "files": ["flux-q4.gguf"]}]
+        assert body["sources"][0]["status"] == "submitted"
+    finally:
+        await close(setup)
+
+
+async def test_image_studio_pull_rejects_v_router_and_unknown_models():
+    setup = await build()
+    try:
+        status, body = await image_studio_call(setup, "post", "/models/v-router/foo/pull")
+        assert status == 404
+        status, body = await image_studio_call(setup, "post", "/models/flux-dev/pull")
+        assert status == 200 and body["sources"][0]["model_id"] == "black-forest-labs/FLUX.1-dev"
+        CONTROL["studio_models"] = [STUDIO_MODELS[2]]
+        status, body = await image_studio_call(setup, "post", "/models/v-router-foo/pull")
+        assert status == 404
+        CONTROL["studio_models"] = [{"key": "remote", "name": "Remote", "source": "v-router", "status": "ready"}]
+        assert (await image_studio_call(setup, "post", "/models/remote/pull"))[0] == 409
+        assert (await image_studio_call(setup, "post", "/models/flux-dev/pull?variant=missing"))[0] == 404
+        assert (await image_studio_call(setup, "post", "/models/flux-dev/pull?variant=../x"))[0] == 400
+    finally:
+        await close(setup)
+
+
+async def test_image_studio_pull_requires_a_same_origin_session():
+    setup = await build()
+    try:
+        response = await setup.client.post(gateway.BASE + "image-studio/models/flux-dev/pull")
+        assert response.status == 403
+    finally:
+        await close(setup)
