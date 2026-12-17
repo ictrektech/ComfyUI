@@ -35,10 +35,13 @@ TASK_TYPE = "comfyui.workflow"
 CONFIG_ENV = "V_SCHEDULER_BACKEND_CONFIG_B64"
 CHANNEL_ENV = "V_SCHEDULER_BACKEND_CHANNEL_TOKEN"
 MAX_CHUNK = 1024 * 1024
+UPLOAD_CHUNK = 512 * 1024
+MAX_GRAPH_BODY = 2 * 1024 * 1024
 POLL = 0.5
 ATTEMPT = re.compile(r"[0-9a-f][0-9a-f-]{0,95}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 MODEL_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,95}")
+ARTIFACT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 WEIGHTS = frozenset({".safetensors", ".sft", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".onnx"})
 
 
@@ -224,8 +227,11 @@ class Transfers:
                 raise web.HTTPConflict(reason="WEIGHT_SHARED_UNAVAILABLE")
             categories = [ALIASES.get(name, name) for name in relative[:-1]]
             category = next((name for name in reversed(categories) if name in CATEGORIES), None)
-            if category is None and len(relative) == 1 and location.suffix in {".safetensors", ".sft"}:
-                category = infer_category(location)
+            if category is None and len(relative) == 1:
+                try:
+                    category = infer_category(location)
+                except Exception:
+                    category = None
             if category:
                 links[Path(category, *parts[1:4], *relative)] = location
         return links
@@ -338,31 +344,101 @@ class Executions:
         pending.write_text(json.dumps(value))
         pending.replace(path)
 
+    @staticmethod
+    def _names(value):
+        if value is None:
+            return []
+        if (not isinstance(value, list) or len(value) > 64
+                or any(not isinstance(name, str) or not ARTIFACT.fullmatch(name) for name in value)
+                or len(set(value)) != len(value)):
+            raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+        return list(value)
+
+    @staticmethod
+    def _workspace_file(workspace, folder, name):
+        if not ARTIFACT.fullmatch(name):
+            raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+        root = (Path(workspace) / folder).resolve()
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+        return path
+
+    async def upload_input(self, name, offset, content):
+        if not ARTIFACT.fullmatch(name) or not content or len(content) > MAX_CHUNK:
+            raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+        port, workspace = await self.local()
+        path = self._workspace_file(workspace, "input", name)
+        received = path.stat().st_size if path.is_file() else 0
+        if offset > received:
+            raise web.HTTPConflict(reason="WORKER_INPUT_CONFLICT")
+        if offset < received:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                if offset + len(content) > received or stream.read(len(content)) != content:
+                    raise web.HTTPConflict(reason="WORKER_INPUT_CONFLICT")
+            return {"name": name, "received_bytes": received}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as stream:
+            stream.write(content)
+        return {"name": name, "received_bytes": offset + len(content)}
+
+    async def _remove_inputs(self, names):
+        if not names:
+            return
+        try:
+            _, workspace = await self.local()
+        except (OSError, RuntimeError, web.HTTPException, TimeoutError):
+            return
+        for name in names:
+            try:
+                self._workspace_file(workspace, "input", name).unlink(missing_ok=True)
+            except (OSError, ValueError, web.HTTPException):
+                pass
+
+    @staticmethod
+    def _input_names(body):
+        names = body.get("inputs") if isinstance(body, dict) else None
+        if not isinstance(names, list):
+            return []
+        return [name for name in names if isinstance(name, str) and ARTIFACT.fullmatch(name)]
+
     async def start(self, attempt, body):
         path = self._path(attempt)
+        failure = None
         async with self.lock:
             record = self._read(path)
             if record:
                 if record.get("fence") != body.get("fence"):
                     raise web.HTTPConflict(reason="WORKER_FENCE_CONFLICT")
                 return record
-            graph = body.get("parameters")
-            fence = body.get("fence")
-            if not isinstance(graph, dict) or not graph:
-                raise web.HTTPUnprocessableEntity(reason="WORKER_PARAMETERS_INVALID")
-            if type(fence) is not int or not MODEL_ID.fullmatch(str(body.get("model_id") or "")):
-                raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
-            record = {"attempt_id": attempt, "task_id": body.get("task_id"), "fence": fence,
-                      "model_id": body["model_id"], "status": "running", "progress": {"percent": 0.0},
-                      "result": {}, "stopped": False, "cancel_requested": False}
-            self._write(path, record)
-            self.pending[attempt] = record
-            self.tasks[attempt] = asyncio.create_task(self._run(path, record, graph, body.get("transfer_id")))
-            return record
+            try:
+                graph = body.get("parameters")
+                fence = body.get("fence")
+                inputs = self._names(body.get("inputs"))
+                artifacts = self._names(body.get("artifacts"))
+                if not isinstance(graph, dict) or not graph:
+                    raise web.HTTPUnprocessableEntity(reason="WORKER_PARAMETERS_INVALID")
+                if type(fence) is not int or not MODEL_ID.fullmatch(str(body.get("model_id") or "")):
+                    raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+                record = {"attempt_id": attempt, "task_id": body.get("task_id"), "fence": fence,
+                          "model_id": body["model_id"], "status": "running", "progress": {"percent": 0.0},
+                          "result": {}, "stopped": False, "cancel_requested": False, "artifacts": artifacts}
+                self._write(path, record)
+                self.pending[attempt] = record
+                self.tasks[attempt] = asyncio.create_task(
+                    self._run(path, record, graph, body.get("transfer_id"), inputs, artifacts))
+                return record
+            except Exception as error:
+                failure = error
+        if failure is not None:
+            await self._remove_inputs(self._input_names(body))
+            raise failure
 
-    async def _run(self, path, record, graph, transfer_id):
+    async def _run(self, path, record, graph, transfer_id, inputs=(), artifacts=()):
         port = None
         prompt_id = None
+        workspace = None
         try:
             if self.select_weights is not None:
                 await self.select_weights(transfer_id)
@@ -372,11 +448,13 @@ class Executions:
             self._write(path, record)
             while True:
                 await asyncio.sleep(POLL)
-                entry = await self._history(port, prompt_id)
+                entry = await self._history(port, prompt_id, bool(artifacts))
                 if entry is None:
                     continue
                 record["status"], result = entry
-                files = self._collect(workspace, result.get("images") or [])
+                files = self._collect(workspace, result.get("images") or [], artifacts) if record["status"] == "succeeded" else {}
+                if artifacts and record["status"] == "succeeded" and any(name not in files for name in artifacts):
+                    raise RuntimeError("remote output is missing")
                 record["result"] = {**{key: value for key, value in result.items() if key != "images"},
                                     "outputs": sorted(files)}
                 if record["status"] == "succeeded":
@@ -390,6 +468,23 @@ class Executions:
             LOGGER.warning("Scheduler attempt %s failed: %s", record["attempt_id"], error)
             record["status"], record["result"] = "failed", {"error": "Local execution failed"}
         finally:
+            if inputs and workspace is None:
+                try:
+                    _, workspace = await self.local()
+                except (OSError, RuntimeError, web.HTTPException, TimeoutError):
+                    workspace = None
+            if workspace is not None:
+                for name in inputs:
+                    try:
+                        self._workspace_file(workspace, "input", name).unlink(missing_ok=True)
+                    except (OSError, ValueError, web.HTTPException):
+                        pass
+                if record.get("status") != "succeeded":
+                    for name in record.get("artifacts") or artifacts:
+                        try:
+                            self._workspace_file(workspace, "output", name).unlink(missing_ok=True)
+                        except (OSError, ValueError, web.HTTPException):
+                            pass
             record["stopped"] = await self._stopped(port, prompt_id)
             if record["cancel_requested"]:
                 record["status"] = "cancelled"
@@ -397,13 +492,18 @@ class Executions:
             self.pending.pop(record["attempt_id"], None)
 
     @staticmethod
-    def _collect(workspace, images):
+    def _collect(workspace, images, artifacts=()):
         files = {}
         for index, image in enumerate(images):
             path = Path(workspace) / "output" / image.get("subfolder", "") / image.get("filename", "")
             if not path.is_file():
                 continue
             name = f"image_{index:02d}{path.suffix}"
+            files[name] = {"path": str(path), "size": path.stat().st_size, "sha256": _sha256(path)}
+        for name in artifacts:
+            path = Executions._workspace_file(workspace, "output", name)
+            if not path.is_file():
+                continue
             files[name] = {"path": str(path), "size": path.stat().st_size, "sha256": _sha256(path)}
         return files
 
@@ -458,6 +558,17 @@ class Executions:
         return {"file_id": file_id, "offset": offset, "size_bytes": entry["size"],
                 "sha256": entry["sha256"], "data_b64": base64.b64encode(content).decode("ascii")}
 
+    async def delete_output(self, attempt, file_id):
+        record = self._read(self._path(attempt))
+        files = self._read(self._files(attempt))
+        if (record.get("status") != "succeeded" or record.get("stopped") is not True
+                or file_id not in (record.get("artifacts") or [])):
+            raise web.HTTPNotFound(reason="WORKER_OUTPUT_NOT_FOUND")
+        entry = files.get(file_id)
+        if entry:
+            Path(entry["path"]).unlink(missing_ok=True)
+        return {"file_id": file_id, "deleted": True}
+
     @staticmethod
     async def _json(port, path):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
@@ -479,7 +590,7 @@ class Executions:
             raise RuntimeError("local ComfyUI rejected the prompt")
         return prompt_id
 
-    async def _history(self, port, prompt_id):
+    async def _history(self, port, prompt_id, allow_no_images=False):
         try:
             history = await self._json(port, f"/history/{prompt_id}")
         except (aiohttp.ClientError, TimeoutError, ValueError):
@@ -494,7 +605,7 @@ class Executions:
             return None
         images = [image for node in (entry.get("outputs") or {}).values()
                   for image in node.get("images") or [] if image.get("type") == "output"]
-        if status.get("status_str") != "success" or not images:
+        if status.get("status_str") != "success" or (not images and not allow_no_images):
             return "failed", {"error": "Local execution failed"}
         return "succeeded", {"images": images}
 
@@ -512,7 +623,12 @@ def _guard(handler, *tokens):
 async def _body(request, limit):
     if request.content_length is not None and request.content_length > limit:
         raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=request.content_length)
-    return await request.read()
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        data.extend(chunk)
+        if len(data) > limit:
+            raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(data))
+    return bytes(data)
 
 
 def install(app, transfers, executions, models, token, manifest_provider=None, drive_token=""):
@@ -568,7 +684,7 @@ def install(app, transfers, executions, models, token, manifest_provider=None, d
         return web.json_response(transfers.delete_model(request.match_info["model_id"]))
 
     async def start(request):
-        body = json.loads(await _body(request, 64 * 1024))
+        body = json.loads(await _body(request, MAX_GRAPH_BODY))
         if not isinstance(body, dict):
             raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
         return web.json_response(await executions.start(request.match_info["attempt"], body))
@@ -585,6 +701,17 @@ def install(app, transfers, executions, models, token, manifest_provider=None, d
         return web.json_response(await executions.output(request.match_info["attempt"],
                                                          request.match_info["file_id"], offset))
 
+    async def delete_output(request):
+        return web.json_response(await executions.delete_output(
+            request.match_info["attempt"], request.match_info["file_id"]))
+
+    async def upload_input(request):
+        offset = request.query.get("offset", "")
+        if not offset.isdecimal() or len(offset) > 16:
+            raise web.HTTPUnprocessableEntity(reason="WORKER_REQUEST_INVALID")
+        return web.json_response(await executions.upload_input(
+            request.match_info["name"], int(offset), await _body(request, MAX_CHUNK)))
+
     for method, path, handler in (
         ("GET", "/scheduler/model-hub", model_hub),
         ("GET", "/scheduler/model-hub/models/{model_id}/manifest", local_manifest),
@@ -598,6 +725,8 @@ def install(app, transfers, executions, models, token, manifest_provider=None, d
         ("POST", "/scheduler/executions/{attempt}/inspect", inspect),
         ("POST", "/scheduler/executions/{attempt}/cancel", cancel),
         ("GET", "/scheduler/executions/{attempt}/outputs/{file_id}", output),
+        ("DELETE", "/scheduler/executions/{attempt}/outputs/{file_id}", delete_output),
+        ("PUT", "/scheduler/inputs/{name}", upload_input),
     ):
         router.add_route(method, path, _guard(handler, token, drive_token))
 
@@ -731,6 +860,72 @@ class Client:
                                    f"{': ' + reason if reason else ''})")
             return body
 
+    @staticmethod
+    async def _worker_upload(worker, token, url, content):
+        async with worker.request("PUT", url, data=content,
+                                  headers={"Authorization": "Bearer " + token}) as response:
+            text = await response.text()
+            try:
+                body = json.loads(text)
+            except ValueError:
+                body = {}
+            if response.status >= 400:
+                reason = body.get("reason") if isinstance(body, dict) else None
+                details = reason or text.strip()[:200] or "no details"
+                raise RuntimeError(f"worker rejected the request ({response.status}: {details})")
+            return body
+
+    async def _wait(self, worker, token, base, attempt, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            state = await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/inspect", {})
+            if state.get("status") in {"succeeded", "failed", "cancelled"} and state.get("stopped"):
+                return state
+            if time.monotonic() >= deadline:
+                await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/cancel", {"fence": 0})
+                raise RuntimeError("remote execution timed out")
+            await asyncio.sleep(1)
+
+    async def _download(self, worker, token, base, attempt, name):
+        path = f"{base}/scheduler/executions/{attempt}/outputs/{quote(name, safe='')}"
+        chunks, offset, size = [], 0, None
+        while size is None or offset < size:
+            chunk = await self._worker(worker, token, "GET", f"{path}?offset={offset}")
+            size = chunk["size_bytes"]
+            data = base64.b64decode(chunk["data_b64"])
+            if not data:
+                break
+            chunks.append(data)
+            offset += len(data)
+        return b"".join(chunks)
+
+    async def run_images(self, placement, graph, images, timeout):
+        """Upload input images to the worker, then run a graph that saves images."""
+        token = placement["drive_token"]
+        if not token:
+            raise RuntimeError("deployment is missing its drive credential; redeploy it")
+        base = str(placement["endpoint"]).rstrip("/")
+        if images:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, connect=5)) as worker:
+                for name, content in images.items():
+                    form = aiohttp.FormData()
+                    form.add_field("image", content, filename=name, content_type="image/png")
+                    form.add_field("overwrite", "true")
+                    form.add_field("type", "input")
+                    async with worker.post(f"{base}/upload/image", data=form,
+                                           headers={"Authorization": "Bearer " + token}) as response:
+                        text = await response.text()
+                        if response.status >= 400:
+                            raise RuntimeError(f"worker rejected the input image ({response.status}: {text.strip()[:200]})")
+                        try:
+                            body = json.loads(text)
+                        except ValueError:
+                            body = {}
+                        uploaded = body.get("name") if isinstance(body, dict) else None
+                        if uploaded and uploaded != name:
+                            raise RuntimeError(f"worker renamed the input image to {uploaded!r}")
+        return await self.run(placement, graph, timeout)
+
     async def run(self, placement, graph, timeout):
         """Run the graph on the deployed worker and return its output files."""
         token = placement["drive_token"]
@@ -740,29 +935,45 @@ class Client:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, connect=5)) as worker:
             start = {"task_id": attempt, "fence": 0, "model_id": "graph", "parameters": graph}
             await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/start", start)
-            deadline = time.monotonic() + timeout
-            while True:
-                state = await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/inspect", {})
-                if state.get("status") in {"succeeded", "failed", "cancelled"} and state.get("stopped"):
-                    break
-                if time.monotonic() >= deadline:
-                    await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/cancel", {"fence": 0})
-                    raise RuntimeError("remote execution timed out")
-                await asyncio.sleep(1)
+            state = await self._wait(worker, token, base, attempt, timeout)
             if state["status"] != "succeeded":
                 error = (state.get("result") or {}).get("error")
                 raise RuntimeError(f"remote execution {state['status']}: {error or 'no error reported'}")
             images = []
             for name in (state.get("result") or {}).get("outputs") or []:
-                path = f"{base}/scheduler/executions/{attempt}/outputs/{quote(name, safe='')}"
-                chunks, offset, size = [], 0, None
-                while size is None or offset < size:
-                    chunk = await self._worker(worker, token, "GET", f"{path}?offset={offset}")
-                    size = chunk["size_bytes"]
-                    data = base64.b64decode(chunk["data_b64"])
-                    if not data:
-                        break
-                    chunks.append(data)
-                    offset += len(data)
-                images.append(b"".join(chunks))
+                images.append(await self._download(worker, token, base, attempt, name))
         return images
+
+    async def run_subgraph(self, placement, graph, inputs, artifacts, timeout):
+        """Run a graph with uploaded inputs and named output artifacts."""
+        token = placement["drive_token"]
+        if not token:
+            raise RuntimeError("deployment is missing its drive credential; redeploy it")
+        attempt, base = uuid.uuid4().hex, str(placement["endpoint"]).rstrip("/")
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, connect=5)) as worker:
+            for name, content in inputs.items():
+                offset = 0
+                while offset < len(content) or (offset == 0 and not content):
+                    chunk = content[offset:offset + UPLOAD_CHUNK]
+                    url = f"{base}/scheduler/inputs/{quote(name, safe='')}?offset={offset}"
+                    await self._worker_upload(worker, token, url, chunk)
+                    if not chunk:
+                        break
+                    offset += len(chunk)
+            start = {"task_id": attempt, "fence": 0, "model_id": "graph", "parameters": graph,
+                     "inputs": list(inputs), "artifacts": list(artifacts)}
+            await self._worker(worker, token, "POST", f"{base}/scheduler/executions/{attempt}/start", start)
+            state = await self._wait(worker, token, base, attempt, timeout)
+            if state["status"] != "succeeded":
+                error = (state.get("result") or {}).get("error")
+                raise RuntimeError(f"remote execution {state['status']}: {error or 'no error reported'}")
+            outputs = {}
+            for name in artifacts:
+                outputs[name] = await self._download(worker, token, base, attempt, name)
+            for name in artifacts:
+                try:
+                    await self._worker(worker, token, "DELETE",
+                                       f"{base}/scheduler/executions/{attempt}/outputs/{quote(name, safe='')}")
+                except (RuntimeError, aiohttp.ClientError, TimeoutError, ValueError):
+                    pass
+        return outputs
