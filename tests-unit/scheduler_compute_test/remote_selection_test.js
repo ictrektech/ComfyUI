@@ -41,6 +41,12 @@ function makeElement(tag) {
       if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this)
     },
     addEventListener(type, listener) { this.events[type] = listener },
+    contains(node) {
+      for (let current = node; current; current = current.parent) {
+        if (current === this) return true
+      }
+      return false
+    },
     click() { this.events.click?.({ preventDefault() {}, stopPropagation() {} }) },
     showModal() { this.open = true },
     close() { this.open = false; this.events.close?.() },
@@ -49,8 +55,10 @@ function makeElement(tag) {
   return element
 }
 const document = {
+  events: {},
   getElementById: () => null,
   createElement: makeElement,
+  addEventListener(type, listener) { this.events[type] = listener },
   head: { append(element) { headChildren.push(element) } },
   body: { append(...elements) { bodyChildren.push(...elements) } }
 }
@@ -189,8 +197,20 @@ function select(...ids) {
 }
 function menuOption(placementIndex = 0) {
   const items = extension.getCanvasMenuItems(canvas)
-  assert.equal(items.length, 1)
-  return items[0].submenu.options[placementIndex]
+  const item = items.find((entry) => entry.content === 'Run on compute node')
+  assert.ok(item, 'remote compute menu exists')
+  return item.submenu.options[placementIndex]
+}
+function byClass(name) {
+  return bodyChildren.find((element) => String(element.className).split(/\s+/).includes(name))
+}
+function command(id) {
+  const entry = extension.commands.find((item) => item.id === id)
+  assert.ok(entry, 'command exists: ' + id)
+  return entry
+}
+function openCommand(id) {
+  return command(id).function()
 }
 const drawOps = []
 const ctx = {
@@ -212,36 +232,63 @@ function drawNow() {
 async function main() {
   await delay(120)
   assert.ok(extension, 'extension registered')
-  const recommendBar = bodyChildren.find((element) => element.className === 'vos-remote-recommend-bar')
-  const recommendPanel = bodyChildren.find((element) => element.className === 'vos-remote-recommend-panel')
-  assert.ok(recommendBar.classList.contains('visible'), 'recommend bar visible')
-  assert.ok(recommendPanel.classList.contains('visible'), 'recommend panel visible')
-  assert.equal(recommendPanel.children.length, 2, 'two recommended regions')
-  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-layer'), false, 'no DOM overlay layer')
-  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-recommend'), false, 'no DOM recommendation frame')
+  assert.equal(extension.commands.length, 2)
+  assert.deepEqual(extension.getSelectionToolboxCommands(), [], 'no selection toolbox commands without selection')
+  assert.equal(byClass('vos-remote-layer'), undefined, 'no DOM overlay layer')
+  assert.equal(byClass('vos-remote-recommend-bar'), undefined, 'no fixed recommendation bar')
   let ops = drawNow()
   assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 4, 'two canvas frames with labels')
   assert.equal(ops.filter((op) => op[0] === 'fillText' && op[1].includes('Recommended regions')).length, 2)
 
-  recommendPanel.children[0].click()
+  select(2)
+  await delay(30)
+  assert.deepEqual(extension.getSelectionToolboxCommands(), [
+    'Vos.RemoteSelection.Open',
+    'Vos.RemoteSelection.Recommend'
+  ])
+  openCommand('Vos.RemoteSelection.Recommend')
+  await delay(20)
+  const recommendPanel = byClass('vos-remote-recommend-panel')
+  assert.ok(recommendPanel && recommendPanel.classList.contains('visible'), 'recommend popover visible')
+  let cards = recommendPanel.children.filter((element) => element.className === 'vos-remote-recommend-card')
+  assert.equal(cards.length, 2, 'two recommended regions')
+  cards[0].click()
   await delay(30)
   assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['2', '3'])
-  let toolbar = bodyChildren.find((element) => element.className === 'vos-remote-toolbar')
-  assert.ok(toolbar.classList.contains('visible'))
+  assert.equal(recommendPanel.classList.contains('visible'), false, 'recommend popover closes after selection')
+
+  openCommand('Vos.RemoteSelection.Open')
+  await delay(20)
+  let toolbar = byClass('vos-remote-toolbar')
+  assert.ok(toolbar.classList.contains('visible'), 'remote popover visible')
   assert.equal(toolbar.vosSelect.disabled, false)
   assert.ok(toolbar.vosHint.textContent.includes('Ready for remote'))
   assert.equal(toolbar.vosComplete.hidden, true)
 
   select(2)
   await delay(30)
+  assert.equal(toolbar.classList.contains('visible'), false, 'selection change closes popover')
+  openCommand('Vos.RemoteSelection.Open')
+  await delay(20)
   assert.equal(toolbar.vosSelect.disabled, true)
   assert.ok(toolbar.vosHint.textContent.includes('VAE'))
   assert.equal(toolbar.vosComplete.hidden, false)
   toolbar.vosComplete.click()
   await delay(30)
   assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['2', '3'])
+  assert.equal(toolbar.classList.contains('visible'), true, 'completion keeps popover open')
   assert.equal(toolbar.vosSelect.disabled, false)
   assert.equal(toolbar.vosComplete.hidden, true)
+
+  document.events.pointerdown({ target: toolbar.vosSelect })
+  assert.equal(toolbar.classList.contains('visible'), true, 'pointerdown inside popover keeps it open')
+  document.events.pointerdown({ target: nodes['1'] })
+  assert.equal(toolbar.classList.contains('visible'), false, 'pointerdown outside closes popover')
+  openCommand('Vos.RemoteSelection.Open')
+  await delay(20)
+  assert.equal(toolbar.classList.contains('visible'), true)
+  document.events.keydown({ key: 'Escape' })
+  assert.equal(toolbar.classList.contains('visible'), false, 'Escape closes popover')
 
   select(2, 3)
   setTimeout(() => {
@@ -270,23 +317,35 @@ async function main() {
   assert.equal(groupA.flags.vosRemoteRegionId, graph.extra.vosRemoteRegions[0].id)
   assert.ok(groupA.title.includes('gpu :8188'))
   assert.deepEqual(groupA.resized.slice().sort(), ['2', '3'])
-  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-layer'), false)
   assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-region'), false)
-  assert.equal(recommendPanel.children.length, 1, 'bound region is no longer recommended')
   ops = drawNow()
-  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 2, 'one canvas recommendation frame')
-  const recommendToggle = recommendBar.children[0]
-  recommendToggle.click()
-  assert.equal(recommendPanel.classList.contains('visible'), false)
-  assert.equal(recommendPanel.children.length, 0)
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 2, 'one remaining canvas recommendation frame')
+
+  openCommand('Vos.RemoteSelection.Recommend')
+  await delay(20)
+  cards = recommendPanel.children.filter((element) => element.className === 'vos-remote-recommend-card')
+  assert.equal(cards.length, 1, 'bound region is no longer recommended')
+  const header = recommendPanel.children.find((element) => element.className === 'vos-remote-recommend-header')
+  assert.ok(header)
+  const toggleButton = header.children[1]
+  assert.equal(toggleButton.textContent, 'Hide markers')
+  toggleButton.click()
+  await delay(20)
   ops = drawNow()
-  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0, 'hidden recommendations are not drawn')
-  recommendToggle.click()
-  assert.equal(recommendPanel.classList.contains('visible'), true)
-  assert.equal(recommendPanel.children.length, 1)
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0, 'hidden markers are not drawn')
+  const showButton = recommendPanel.children.find((element) => element.className === 'vos-remote-recommend-header').children[1]
+  assert.equal(showButton.textContent, 'Show markers')
+  showButton.click()
+  await delay(20)
   ops = drawNow()
   assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 2)
-  assert.ok(toolbar && toolbar.classList.contains('visible'))
+  openCommand('Vos.RemoteSelection.Recommend')
+  await delay(20)
+  assert.equal(recommendPanel.classList.contains('visible'), false)
+
+  openCommand('Vos.RemoteSelection.Open')
+  await delay(20)
+  assert.ok(toolbar.classList.contains('visible'))
   assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
   toolbar.vosSelect.value = 'b'.repeat(32)
   toolbar.vosSelect.events.change()
@@ -302,7 +361,13 @@ async function main() {
   canvas.selectedItems = new Set([groupA])
   canvas.onSelectionChange?.({})
   await delay(30)
-  assert.ok(toolbar.classList.contains('visible'), 'selecting native group shows remote toolbar')
+  assert.deepEqual(extension.getSelectionToolboxCommands(), [
+    'Vos.RemoteSelection.Open',
+    'Vos.RemoteSelection.Recommend'
+  ])
+  openCommand('Vos.RemoteSelection.Open')
+  await delay(20)
+  assert.ok(toolbar.classList.contains('visible'), 'selecting native group shows remote popover action')
   assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
   toolbar.vosSelect.value = 'b'.repeat(32)
   toolbar.vosSelect.events.change()
@@ -326,10 +391,20 @@ async function main() {
   assert.equal(preflightBodies.at(-1).typed, true)
   assert.equal(graph._groups.length, 2, 'second native group created')
   await delay(30)
-  assert.equal(recommendBar.classList.contains('visible'), false, 'recommend bar hides with no candidates')
-  assert.equal(recommendPanel.children.length, 0)
+  assert.deepEqual(extension.getSelectionToolboxCommands(), [
+    'Vos.RemoteSelection.Open',
+    'Vos.RemoteSelection.Recommend'
+  ])
   ops = drawNow()
   assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0)
+  openCommand('Vos.RemoteSelection.Recommend')
+  await delay(20)
+  assert.equal(recommendPanel.classList.contains('visible'), true)
+  assert.equal(recommendPanel.children.filter((element) => element.className === 'vos-remote-recommend-card').length, 0)
+  assert.ok(recommendPanel.children.some((element) => element.className === 'vos-remote-recommend-empty'))
+  openCommand('Vos.RemoteSelection.Recommend')
+  await delay(20)
+  assert.equal(recommendPanel.classList.contains('visible'), false)
 
   lastRewritten = null
   missing = true

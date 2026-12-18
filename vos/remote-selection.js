@@ -4,6 +4,9 @@
   const MAX_OUTPUTS = 8
   const MAX_INPUTS = 64
   const REGION_COLORS = ['#4A90E2', '#38A169', '#D69E2E', '#805AD5', '#E53E3E', '#319795']
+  const REMOTE_COMMAND_ID = 'Vos.RemoteSelection.Open'
+  const RECOMMEND_COMMAND_ID = 'Vos.RemoteSelection.Recommend'
+  const SELECTION_COMMANDS = [REMOTE_COMMAND_ID, RECOMMEND_COMMAND_ID]
   const FORBIDDEN_TYPES = new Set([
     'MODEL', 'CLIP', 'VAE', 'CONDITIONING', 'CONTROL_NET', 'GUIDER', 'SAMPLER', 'SIGMAS',
     'NOISE', 'MODEL_PATCH', 'CLIP_VISION', 'CLIP_VISION_OUTPUT', 'STYLE_MODEL', 'GLIGEN',
@@ -45,7 +48,9 @@
     toolbarValid: ['可远程', 'Ready for remote'],
     completeSelection: ['补全选区', 'Complete selection'],
     recommendTitle: ['推荐选区', 'Recommended regions'],
-    recommendToggle: ['显示或隐藏推荐选区', 'Show or hide recommended regions'],
+    recommendShow: ['显示标记', 'Show markers'],
+    recommendHide: ['隐藏标记', 'Hide markers'],
+    recommendEmpty: ['暂无推荐选区', 'No recommended regions'],
     recommendCard: ['推荐', 'Recommended'],
     recommendNodes: ['个节点', 'nodes'],
     close: ['关闭', 'Close']
@@ -65,12 +70,16 @@
   let recommendVisible = true
   let recommendDirty = true
   let recommendPanelKey = ''
-  let recommendBar = null
   let recommendPanel = null
-  let recommendToggle = null
   let recommendHoverKey = ''
+  let popoverMode = null
+  let popoverDismissHooked = false
+  let toolboxLabelsHooked = false
+  let toolboxLabelFrame = 0
+  let toolboxObserver = null
   let graphHooked = false
   let nativeSyncRunning = false
+  let preservePopoverOnSelection = false
   const nativeRegionGroups = new Map()
   const nativeGroupFits = new Map()
 
@@ -93,12 +102,12 @@
       .vos-remote-dialog ul { margin: 0; padding-left: 18px; }
       .vos-remote-dialog li { margin: 3px 0; overflow-wrap: anywhere; }
       .vos-remote-dialog p { margin: 8px 0 0; opacity: .75; }
-      .vos-remote-toolbar { position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
-        z-index: 1500; display: none; align-items: center; gap: 10px; padding: 8px 12px;
-        border-radius: 10px; color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b);
-        border: 1px solid var(--border-color, #484e5b); box-shadow: 0 4px 16px #0006;
-        font-size: 13px; white-space: nowrap; }
-      .vos-remote-toolbar.visible { display: flex; }
+      .vos-remote-popover { position: fixed; z-index: 1600; display: none; box-sizing: border-box;
+        color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b);
+        border: 1px solid var(--border-color, #484e5b); border-radius: 10px;
+        box-shadow: 0 4px 16px #0008; font-size: 13px; }
+      .vos-remote-popover.visible { display: flex; }
+      .vos-remote-toolbar { align-items: center; gap: 10px; padding: 8px 12px; white-space: nowrap; }
       .vos-remote-toolbar label { display: flex; align-items: center; gap: 6px; }
       .vos-remote-toolbar select { padding: 4px 8px; border-radius: 6px; color: inherit;
         background: var(--comfy-input-bg, #2c2f38); border: 1px solid var(--border-color, #484e5b); }
@@ -108,16 +117,13 @@
       .vos-remote-toolbar .vos-remote-hint { opacity: .7; max-width: min(480px, 46vw);
         overflow: hidden; text-overflow: ellipsis; }
       .vos-remote-toolbar button[hidden] { display: none; }
-      .vos-remote-recommend-bar { position: fixed; top: 12px; right: 12px; z-index: 1500; display: none;
-        align-items: center; gap: 8px; }
-      .vos-remote-recommend-bar.visible { display: flex; }
-      .vos-remote-recommend-toggle { padding: 6px 10px; border-radius: 8px; cursor: pointer;
-        color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b);
-        border: 1px solid var(--border-color, #484e5b); box-shadow: 0 4px 16px #0006; font-size: 12px; }
-      .vos-remote-recommend-toggle.active { border-color: #d69e2e; color: #f6d365; }
-      .vos-remote-recommend-panel { position: fixed; top: 50px; right: 12px; z-index: 1500; display: none;
-        flex-direction: column; gap: 8px; width: min(320px, 44vw); max-height: 60vh; overflow: auto; }
-      .vos-remote-recommend-panel.visible { display: flex; }
+      .vos-remote-recommend-panel { flex-direction: column; gap: 8px; padding: 10px;
+        width: min(360px, calc(100vw - 16px)); max-height: 55vh; overflow: auto; }
+      .vos-remote-recommend-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .vos-remote-recommend-header strong { font-size: 13px; font-weight: 600; color: #f6d365; }
+      .vos-remote-recommend-header button { padding: 2px 6px; border-radius: 5px; cursor: pointer;
+        color: inherit; background: transparent; border: 1px solid var(--border-color, #484e5b); font-size: 11px; }
+      .vos-remote-recommend-empty { margin: 0; opacity: .7; font-size: 12px; }
       .vos-remote-recommend-card { display: flex; flex-direction: column; gap: 2px; text-align: left;
         padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--fg-color, #e5e5e5);
         background: var(--comfy-menu-bg, #22242b); border: 1px solid var(--border-color, #484e5b);
@@ -708,12 +714,17 @@
     updateOverlay()
   }
 
-  function selectNodeIds(ids) {
+  function selectNodeIds(ids, preservePopover = false) {
     const nodes = ids.map(graphNode).filter(Boolean)
     if (!nodes.length) return
     const canvas = app()?.canvas
-    if (canvas?.selectItems) canvas.selectItems(nodes)
-    else if (canvas) canvas.selectedItems = new Set(nodes)
+    preservePopoverOnSelection = preservePopover
+    try {
+      if (canvas?.selectItems) canvas.selectItems(nodes)
+      else if (canvas) canvas.selectedItems = new Set(nodes)
+    } finally {
+      preservePopoverOnSelection = false
+    }
     toolbarKey = ''
     scheduleOverlay()
   }
@@ -721,7 +732,7 @@
   function ensureToolbar() {
     if (toolbar) return toolbar
     toolbar = document.createElement('div')
-    toolbar.className = 'vos-remote-toolbar'
+    toolbar.className = 'vos-remote-popover vos-remote-toolbar'
     const count = document.createElement('span')
     const label = document.createElement('label')
     const labelText = document.createElement('span')
@@ -780,7 +791,7 @@
       const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
       const completion = completeGroup(ids)
       if (!completion) return
-      selectNodeIds(completion.ids)
+      selectNodeIds(completion.ids, true)
     })
     clear.addEventListener('click', () => {
       const canvas = app()?.canvas
@@ -798,11 +809,110 @@
     return toolbar
   }
 
+  function placePopover(element, measure = false) {
+    const canvas = app()?.canvas
+    const nodes = selectionContext(canvas).ids.map(graphNode).filter(Boolean)
+    const bounds = nodesBounds(nodes)
+    const rect = canvas?.canvas?.getBoundingClientRect?.()
+    if (!bounds || !rect) return
+    if (measure || !element.__vosPopoverSize) {
+      element.__vosPopoverSize = {
+        width: element.offsetWidth || 320,
+        height: element.offsetHeight || 60
+      }
+    }
+    const scale = canvas.ds?.scale || 1
+    const offset = canvas.ds?.offset || [0, 0]
+    const left = rect.left + (bounds.minX + offset[0]) * scale
+    const right = rect.left + (bounds.maxX + offset[0]) * scale
+    const top = rect.top + (bounds.minY + offset[1]) * scale
+    const bottom = rect.top + (bounds.maxY + offset[1]) * scale
+    const viewportWidth = window.innerWidth || 1200
+    const viewportHeight = window.innerHeight || 800
+    const { width, height } = element.__vosPopoverSize
+    const margin = 8
+    const x = Math.min(Math.max((left + right) / 2 - width / 2, margin), Math.max(margin, viewportWidth - width - margin))
+    let y = bottom + 12
+    if (y + height > viewportHeight - margin) y = Math.max(margin, top - height - 56)
+    y = Math.min(y, Math.max(margin, viewportHeight - height - margin))
+    element.style.left = `${x}px`
+    element.style.top = `${y}px`
+  }
+
+  function closePopover() {
+    if (!popoverMode) return
+    popoverMode = null
+    toolbarKey = ''
+    recommendPanelKey = ''
+    updateOverlay()
+  }
+
+  function togglePopover(mode) {
+    popoverMode = popoverMode === mode ? null : mode
+    toolbarKey = ''
+    recommendPanelKey = ''
+    updateOverlay()
+  }
+
+  function decorateToolboxLabels() {
+    if (typeof document.querySelectorAll !== 'function') return
+    for (const button of document.querySelectorAll('.selection-toolbox button')) {
+      const icon = button.querySelector?.('i')
+      const className = String(icon?.className || '')
+      const label = className.includes('lucide--server') ? t('menu')
+        : className.includes('lucide--sparkles') ? t('recommendTitle') : ''
+      if (!label) continue
+      if (button.title !== label) button.title = label
+      if (button.getAttribute?.('aria-label') !== label) button.setAttribute?.('aria-label', label)
+    }
+  }
+
+  function scheduleToolboxLabels() {
+    if (toolboxLabelFrame) return
+    const raf = window.requestAnimationFrame || ((callback) => setTimeout(callback, 16))
+    toolboxLabelFrame = raf(() => {
+      toolboxLabelFrame = 0
+      decorateToolboxLabels()
+    })
+  }
+
+  function hookToolboxLabels() {
+    if (toolboxLabelsHooked) return
+    toolboxLabelsHooked = true
+    if (typeof document.querySelectorAll === 'function') scheduleToolboxLabels()
+    if (typeof MutationObserver === 'function') {
+      toolboxObserver = new MutationObserver(scheduleToolboxLabels)
+      toolboxObserver.observe(document.body, { childList: true, subtree: true })
+    }
+  }
+
+  function hookPopoverDismiss() {
+    if (popoverDismissHooked) return
+    popoverDismissHooked = true
+    if (typeof document.addEventListener !== 'function') return
+    document.addEventListener('pointerdown', (event) => {
+      if (!popoverMode) return
+      const target = event.target
+      if (toolbar?.contains?.(target)) return
+      if (recommendPanel?.contains?.(target)) return
+      if (target?.closest?.('.selection-toolbox')) return
+      closePopover()
+    }, true)
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && popoverMode) closePopover()
+    }, true)
+  }
+
   function renderToolbar() {
+    if (popoverMode !== 'remote') {
+      if (toolbar) toolbar.classList.remove('visible')
+      return
+    }
     const canvas = app()?.canvas
     const context = selectionContext(canvas)
     const ids = context.ids
     if (!ids.length) {
+      popoverMode = null
       if (toolbar) toolbar.classList.remove('visible')
       toolbarKey = ''
       return
@@ -822,7 +932,11 @@
       + placements.map((placement) => placement.deployment_id + ':' + placement.label).join(',') + '|'
       + (analysis ? `${analysis.valid}:${analysis.error}:${analysis.inputs}:${analysis.outputs}` : '') + '|'
       + (completion ? completion.ids.slice().sort().join(',') : '')
-    if (key === toolbarKey) return
+    if (key === toolbarKey) {
+      toolbar.classList.add('visible')
+      placePopover(toolbar, false)
+      return
+    }
     toolbarKey = key
     toolbar.classList.add('visible')
     toolbar.vosCount.textContent = zh ? `已选 ${ids.length} 个节点` : `${ids.length} nodes selected`
@@ -876,6 +990,7 @@
       toolbar.vosHint.title = toolbar.vosHint.textContent
       toolbar.vosClear.disabled = info.state !== 'region'
     }
+    placePopover(toolbar, true)
   }
 
   function nodesBounds(nodes) {
@@ -938,32 +1053,12 @@
   }
 
   function ensureRecommendUI() {
-    if (recommendBar) return
-    recommendBar = document.createElement('div')
-    recommendBar.className = 'vos-remote-recommend-bar'
-    const toggle = document.createElement('button')
-    toggle.type = 'button'
-    toggle.className = 'vos-remote-recommend-toggle'
-    toggle.addEventListener('click', (event) => {
-      event.preventDefault()
-      event.stopPropagation()
-      recommendVisible = !recommendVisible
-      recommendHoverKey = ''
-      recommendDirty = true
-      toolbarKey = ''
-      updateOverlay()
-      app()?.canvas?.setDirty?.(true, true)
-    })
-    recommendBar.append(toggle)
+    if (recommendPanel) return
     recommendPanel = document.createElement('div')
-    recommendPanel.className = 'vos-remote-recommend-panel'
-    recommendToggle = toggle
-    for (const element of [recommendBar, recommendPanel]) {
-      for (const type of ['pointerdown', 'mousedown', 'click']) {
-        element.addEventListener(type, (event) => event.stopPropagation())
-      }
+    recommendPanel.className = 'vos-remote-popover vos-remote-recommend-panel'
+    for (const type of ['pointerdown', 'mousedown', 'click']) {
+      recommendPanel.addEventListener(type, (event) => event.stopPropagation())
     }
-    document.body.append(recommendBar)
     document.body.append(recommendPanel)
   }
 
@@ -981,65 +1076,90 @@
 
   function selectCandidate(candidate) {
     const nodes = candidate.ids.map(graphNode).filter(Boolean)
+    popoverMode = null
+    toolbarKey = ''
+    recommendPanelKey = ''
     selectNodeIds(candidate.ids)
     centerNodes(nodes)
   }
 
+  function buildRecommendHeader() {
+    const header = document.createElement('div')
+    header.className = 'vos-remote-recommend-header'
+    const title = document.createElement('strong')
+    title.textContent = `${t('recommendTitle')} (${recommendations.length})`
+    const toggle = document.createElement('button')
+    toggle.type = 'button'
+    toggle.textContent = recommendVisible ? t('recommendHide') : t('recommendShow')
+    toggle.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      recommendVisible = !recommendVisible
+      recommendHoverKey = ''
+      recommendPanelKey = ''
+      app()?.canvas?.setDirty?.(true, true)
+      updateOverlay()
+    })
+    header.append(title, toggle)
+    return header
+  }
+
   function renderRecommendUI() {
+    if (popoverMode !== 'recommend') {
+      if (recommendPanel) {
+        recommendPanel.classList.remove('visible')
+        if (recommendPanel.children.length) recommendPanel.replaceChildren()
+      }
+      recommendPanelKey = ''
+      return
+    }
     ensureRecommendUI()
-    const has = recommendations.length > 0
-    if (!has) {
-      recommendBar.classList.remove('visible')
-      recommendPanel.classList.remove('visible')
-      if (recommendPanelKey !== '' || recommendPanel.children.length) recommendPanel.replaceChildren()
-      recommendPanelKey = ''
-      return
-    }
-    recommendBar.classList.add('visible')
-    recommendToggle.textContent = `${t('recommendTitle')} (${recommendations.length})`
-    recommendToggle.title = t('recommendToggle')
-    recommendToggle.setAttribute('aria-expanded', String(recommendVisible))
-    if (recommendVisible) recommendToggle.classList.add('active')
-    else recommendToggle.classList.remove('active')
-    if (recommendVisible) recommendPanel.classList.add('visible')
-    else recommendPanel.classList.remove('visible')
-    if (!recommendVisible) {
-      if (recommendPanel.children.length) recommendPanel.replaceChildren()
-      recommendPanelKey = ''
-      return
-    }
-    const key = recommendations.map((candidate) => candidate.key).join('|')
+    recommendPanel.classList.add('visible')
+    const key = recommendations.length
+      ? `${recommendVisible}|` + recommendations.map((candidate) => candidate.key).join('|')
+      : `empty|${recommendVisible}`
+    let rebuilt = false
     if (key !== recommendPanelKey) {
       recommendPanelKey = key
-      const cards = recommendations.map((candidate, index) => {
-        const card = document.createElement('button')
-        card.type = 'button'
-        card.className = 'vos-remote-recommend-card'
-        const title = document.createElement('strong')
-        title.textContent = `${t('recommendCard')} ${index + 1} · ${candidate.ids.length} ${t('recommendNodes')}`
-        const summary = document.createElement('span')
-        summary.textContent = candidate.summary
-        const detail = document.createElement('small')
-        detail.textContent = candidate.detail
-        card.append(title, summary, detail)
-        card.addEventListener('click', (event) => {
-          event.preventDefault()
-          event.stopPropagation()
-          selectCandidate(candidate)
+      rebuilt = true
+      const header = buildRecommendHeader()
+      if (!recommendations.length) {
+        const empty = document.createElement('p')
+        empty.className = 'vos-remote-recommend-empty'
+        empty.textContent = t('recommendEmpty')
+        recommendPanel.replaceChildren(header, empty)
+      } else {
+        const cards = recommendations.map((candidate, index) => {
+          const card = document.createElement('button')
+          card.type = 'button'
+          card.className = 'vos-remote-recommend-card'
+          const cardTitle = document.createElement('strong')
+          cardTitle.textContent = `${t('recommendCard')} ${index + 1} · ${candidate.ids.length} ${t('recommendNodes')}`
+          const summary = document.createElement('span')
+          summary.textContent = candidate.summary
+          const detail = document.createElement('small')
+          detail.textContent = candidate.detail
+          card.append(cardTitle, summary, detail)
+          card.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            selectCandidate(candidate)
+          })
+          card.addEventListener('mouseenter', () => {
+            recommendHoverKey = candidate.key
+            app()?.canvas?.setDirty?.(true, true)
+          })
+          card.addEventListener('mouseleave', () => {
+            if (recommendHoverKey !== candidate.key) return
+            recommendHoverKey = ''
+            app()?.canvas?.setDirty?.(true, true)
+          })
+          return card
         })
-        card.addEventListener('mouseenter', () => {
-          recommendHoverKey = candidate.key
-          app()?.canvas?.setDirty?.(true, true)
-        })
-        card.addEventListener('mouseleave', () => {
-          if (recommendHoverKey !== candidate.key) return
-          recommendHoverKey = ''
-          app()?.canvas?.setDirty?.(true, true)
-        })
-        return card
-      })
-      recommendPanel.replaceChildren(...cards)
+        recommendPanel.replaceChildren(header, ...cards)
+      }
     }
+    placePopover(recommendPanel, rebuilt)
   }
 
   function updateOverlay() {
@@ -1070,7 +1190,9 @@
     const previousSelection = canvas.onSelectionChange
     canvas.onSelectionChange = function (...args) {
       const result = previousSelection?.apply(this, args)
+      if (popoverMode && !preservePopoverOnSelection) popoverMode = null
       toolbarKey = ''
+      recommendPanelKey = ''
       scheduleOverlay()
       return result
     }
@@ -1376,6 +1498,22 @@
     try {
       current.registerExtension({
         name: 'Vos.RemoteSelection',
+        commands: [
+          {
+            id: REMOTE_COMMAND_ID,
+            icon: 'icon-[lucide--server]',
+            label: t('menu'),
+            tooltip: t('menu'),
+            function: () => togglePopover('remote')
+          },
+          {
+            id: RECOMMEND_COMMAND_ID,
+            icon: 'icon-[lucide--sparkles]',
+            label: t('recommendTitle'),
+            tooltip: t('recommendTitle'),
+            function: () => togglePopover('recommend')
+          }
+        ],
         afterConfigureGraph() {
           loadedGraph = null
           nativeRegionGroups.clear()
@@ -1383,22 +1521,61 @@
           recommendHoverKey = ''
           loadRegions(true)
           toolbarKey = ''
+          recommendPanelKey = ''
+          popoverMode = null
           scheduleOverlay()
         },
+        getSelectionToolboxCommands() {
+          return selectionContext(app()?.canvas).ids.length ? SELECTION_COMMANDS : []
+        },
         getCanvasMenuItems(canvas) {
+          const items = []
           const nodes = executableNodes(selectedNodes(canvas))
-          if (!nodes.length) return []
-          refreshPlacements()
-          const options = placements.map((placement) => ({
-            content: placement.label,
-            callback: () => queueRemote(nodes, placement)
-          }))
-          if (!options.length) options.push({ content: t('noPlacements'), disabled: true })
-          return [{
-            content: t('menu'),
-            has_submenu: true,
-            submenu: { options }
-          }]
+          if (nodes.length) {
+            refreshPlacements()
+            const options = placements.map((placement) => ({
+              content: placement.label,
+              callback: () => queueRemote(nodes, placement)
+            }))
+            if (!options.length) options.push({ content: t('noPlacements'), disabled: true })
+            items.push({
+              content: t('menu'),
+              has_submenu: true,
+              submenu: { options }
+            })
+            const context = selectionContext(canvas)
+            const info = context.groupRegion
+              ? { state: 'region', region: context.groupRegion } : findRegionForSelection(context.ids)
+            if (info.state === 'new') {
+              const data = graphData()
+              if (!analyzeGroup(context.ids, data).valid) {
+                const completion = completeGroup(context.ids, data)
+                if (completion) {
+                  items.push({
+                    content: t('completeSelection'),
+                    callback: () => selectNodeIds(completion.ids)
+                  })
+                }
+              }
+            }
+          }
+          if (recommendDirty) {
+            recommendDirty = false
+            computeRecommendations()
+          }
+          if (recommendations.length) {
+            items.push({
+              content: t('recommendTitle'),
+              has_submenu: true,
+              submenu: {
+                options: recommendations.map((candidate, index) => ({
+                  content: `${t('recommendCard')} ${index + 1} · ${candidate.ids.length} ${t('recommendNodes')} · ${candidate.summary}`,
+                  callback: () => selectCandidate(candidate)
+                }))
+              }
+            })
+          }
+          return items
         }
       })
       registered = true
@@ -1419,6 +1596,8 @@
     timer = undefined
     style()
     hookGraphEvents()
+    hookPopoverDismiss()
+    hookToolboxLabels()
     refreshPlacements()
     setInterval(refreshPlacements, 30000)
     installQueueWrapperWithRetry()
