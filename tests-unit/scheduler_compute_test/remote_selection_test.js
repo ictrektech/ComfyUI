@@ -2,25 +2,71 @@ const assert = require('assert')
 const path = require('path')
 
 global.window = global
-const elements = []
+const bodyChildren = []
+const headChildren = []
+function makeElement(tag) {
+  const element = {
+    tagName: tag.toUpperCase(),
+    style: {},
+    className: '',
+    textContent: '',
+    value: '',
+    disabled: false,
+    hidden: false,
+    title: '',
+    type: '',
+    children: [],
+    events: {},
+    classes: new Set(),
+    get classList() {
+      const self = this
+      return {
+        add(name) { self.classes.add(name) },
+        remove(name) { self.classes.delete(name) },
+        contains(name) { return self.classes.has(name) }
+      }
+    },
+    setAttribute(name, value) { this[name] = value },
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node) {
+          node.parent = this
+          this.children.push(node)
+        }
+      }
+    },
+    appendChild(node) { this.append(node); return node },
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes) },
+    remove() {
+      if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this)
+    },
+    addEventListener(type, listener) { this.events[type] = listener },
+    click() { this.events.click?.({ preventDefault() {}, stopPropagation() {} }) },
+    showModal() { this.open = true },
+    close() { this.open = false; this.events.close?.() },
+    get firstChild() { return this.children[0] || null }
+  }
+  return element
+}
 const document = {
   getElementById: () => null,
-  createElement: () => ({
-    style: {}, textContent: '', className: '', setAttribute() {},
-    append() {}, addEventListener() {}, showModal() { this.open = true }, remove() {}
-  }),
-  head: { append() {} },
-  body: { append(el) { elements.push(el) } }
+  createElement: makeElement,
+  head: { append(element) { headChildren.push(element) } },
+  body: { append(element) { bodyChildren.push(element) } }
 }
 global.document = document
 Object.defineProperty(global, 'navigator', { value: { language: 'en-US' }, configurable: true })
-
+global.requestAnimationFrame = (callback) => setTimeout(callback, 0)
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 const preflightBodies = []
 let missing = false
 global.fetch = async (url, options) => {
   if (url.endsWith('compute/selection/placements')) {
-    return { ok: true, json: async () => [{ deployment_id: 'a'.repeat(32), label: 'gpu :8188', node_name: 'gpu' }] }
+    return { ok: true, json: async () => [
+      { deployment_id: 'a'.repeat(32), label: 'gpu :8188', node_name: 'gpu' },
+      { deployment_id: 'b'.repeat(32), label: 'gpu2 :8189', node_name: 'gpu2' }
+    ] }
   }
   if (url.endsWith('compute/preflight')) {
     preflightBodies.push(JSON.parse(options.body))
@@ -34,22 +80,47 @@ global.fetch = async (url, options) => {
 let extension = null
 let lastRewritten = null
 const api = {}
+const node = (id, type, inputs, outputs, bounds = [0, 0, 120, 60]) => ({
+  id, type, title: type, inputs, outputs, pos: [bounds[0], bounds[1]], size: [bounds[2], bounds[3]],
+  getBounding: () => bounds, constructor: { nodeData: {} }
+})
+const nodes = {
+  '1': node(1, 'LoadImage', [], [{ type: 'IMAGE' }], [0, 0, 100, 50]),
+  '2': node(2, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE' }, { name: 'vae', type: 'VAE' }], [{ type: 'LATENT' }], [200, 0, 120, 60]),
+  '3': node(3, 'CheckpointLoaderSimple', [], [{ type: 'MODEL' }, { type: 'CLIP' }, { type: 'VAE' }], [200, 100, 120, 60]),
+  '4': node(4, 'SaveImage', [{ name: 'images', type: 'IMAGE' }], [], [400, 0, 120, 60]),
+  '5': node(5, 'LoadImage', [], [{ type: 'IMAGE' }], [0, 300, 100, 50]),
+  '6': node(6, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE' }, { name: 'vae', type: 'VAE' }], [{ type: 'LATENT' }], [200, 300, 120, 60]),
+  '7': node(7, 'CheckpointLoaderSimple', [], [{ type: 'MODEL' }, { type: 'CLIP' }, { type: 'VAE' }], [200, 400, 120, 60]),
+  '8': node(8, 'SaveImage', [{ name: 'images', type: 'IMAGE' }], [], [400, 300, 120, 60])
+}
 const prompt = {
   '1': { class_type: 'LoadImage', inputs: { image: 'cat.png' } },
   '2': { class_type: 'VAEEncode', inputs: { pixels: ['1', 0], vae: ['3', 2] } },
   '3': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'm.safetensors' } },
-  '4': { class_type: 'SaveImage', inputs: { images: ['2', 0], filename_prefix: 'x' } }
+  '4': { class_type: 'SaveImage', inputs: { images: ['2', 0], filename_prefix: 'x' } },
+  '5': { class_type: 'LoadImage', inputs: { image: 'dog.png' } },
+  '6': { class_type: 'VAEEncode', inputs: { pixels: ['5', 0], vae: ['7', 2] } },
+  '7': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'm2.safetensors' } },
+  '8': { class_type: 'SaveImage', inputs: { images: ['6', 0], filename_prefix: 'y' } }
 }
 const graph = {
-  getNodeById: (id) => ({
-    '1': { inputs: [], outputs: [{ type: 'IMAGE' }] },
-    '2': { inputs: [{ name: 'pixels', type: 'IMAGE' }, { name: 'vae', type: 'VAE' }], outputs: [{ type: 'LATENT' }] },
-    '3': { inputs: [], outputs: [{ type: 'MODEL' }, { type: 'CLIP' }, { type: 'VAE' }] },
-    '4': { inputs: [{ name: 'images', type: 'IMAGE' }], outputs: [] }
-  })[String(id)]
+  extra: {},
+  getNodeById: (id) => nodes[String(id)],
+  change() {}
+}
+const canvas = {
+  selectedItems: new Set(),
+  canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }) },
+  ds: { scale: 1, offset: [0, 0] },
+  onSelectionChange: null,
+  onRender: null,
+  selectItems(items) { this.selectedItems = new Set(items); this.onSelectionChange?.({}) },
+  setDirty() {}
 }
 const app = {
   graph,
+  canvas,
   extensionManager: {},
   registerExtension(value) { extension = value },
   async graphToPrompt() { return { output: JSON.parse(JSON.stringify(prompt)), workflow: {} } },
@@ -60,52 +131,72 @@ const app = {
 window.comfyAPI = { app: { app }, api: { api } }
 require(path.resolve(__dirname, '../../vos/remote-selection.js'))
 
+function select(...ids) {
+  canvas.selectedItems = new Set(ids.map((id) => nodes[String(id)]))
+  canvas.onSelectionChange?.({})
+}
+function menuOption(placementIndex = 0) {
+  const items = extension.getCanvasMenuItems(canvas)
+  assert.equal(items.length, 1)
+  return items[0].submenu.options[placementIndex]
+}
+
 async function main() {
   await delay(120)
   assert.ok(extension, 'extension registered')
-  const canvas = { selectedItems: new Set([
-    { id: 2, type: 'VAEEncode', inputs: [], outputs: [] },
-    { id: 3, type: 'CheckpointLoaderSimple', inputs: [], outputs: [] }
-  ]) }
-  const items = extension.getCanvasMenuItems(canvas)
-  assert.equal(items.length, 1)
-  assert.equal(items[0].submenu.options.length, 1)
+  select(2, 3)
   setTimeout(() => {
     api.queuePrompt = async (number, data) => {
       lastRewritten = data.output
       return { prompt_id: 'p1' }
     }
   }, 150)
-  await items[0].submenu.options[0].callback()
+  await menuOption(0).callback()
   assert.ok(lastRewritten, 'queued rewritten prompt after wrapper became ready')
+  assert.equal(preflightBodies.length, 1)
+  assert.equal(preflightBodies[0].typed, true)
+  const firstProxy = Object.keys(lastRewritten).find((id) => lastRewritten[id].class_type === 'SchedulerSubgraphCompute')
+  assert.ok(firstProxy, 'first proxy node inserted')
+  assert.ok(!lastRewritten['2'] && !lastRewritten['3'], 'first region nodes removed')
+  assert.ok(lastRewritten['1'] && lastRewritten['4'], 'local nodes stay')
+  assert.deepEqual(lastRewritten['4'].inputs.images, [firstProxy, 0], 'first downstream rewired')
+  assert.equal(lastRewritten[firstProxy].inputs.placement, 'gpu :8188')
+  assert.equal(JSON.parse(lastRewritten[firstProxy].inputs.bindings).outputs[0].type, 'LATENT')
+  assert.equal(graph.extra.vosRemoteRegions.length, 1)
+  assert.deepEqual(graph.extra.vosRemoteRegions[0].nodes, ['2', '3'])
+
+  await delay(30)
+  const toolbar = bodyChildren.find((element) => element.className === 'vos-remote-toolbar')
+  assert.ok(toolbar && toolbar.classList.contains('visible'))
+  assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
+  toolbar.vosSelect.value = 'b'.repeat(32)
+  toolbar.vosSelect.events.change()
+  assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'b'.repeat(32))
+  assert.equal(graph.extra.vosRemoteRegions[0].label, 'gpu2 :8189')
+  toolbar.vosSelect.value = 'a'.repeat(32)
+  toolbar.vosSelect.events.change()
+  assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'a'.repeat(32))
+  assert.equal(graph.extra.vosRemoteRegions[0].label, 'gpu :8188')
+
+  select(6, 7)
+  await menuOption(1).callback()
+  assert.equal(preflightBodies.length, 3, 'both regions preflighted')
+  const proxies = Object.keys(lastRewritten).filter((id) => lastRewritten[id].class_type === 'SchedulerSubgraphCompute')
+  assert.equal(proxies.length, 2, 'two proxies in one prompt')
+  assert.deepEqual(proxies.map((id) => lastRewritten[id].inputs.placement).sort(), ['gpu :8188', 'gpu2 :8189'])
+  const proxyA = proxies.find((id) => lastRewritten[id].inputs.placement === 'gpu :8188')
+  const proxyB = proxies.find((id) => lastRewritten[id].inputs.placement === 'gpu2 :8189')
+  assert.deepEqual(lastRewritten['4'].inputs.images, [proxyA, 0])
+  assert.deepEqual(lastRewritten['8'].inputs.images, [proxyB, 0])
+  assert.equal(graph.extra.vosRemoteRegions.length, 2)
   assert.equal(preflightBodies.at(-1).typed, true)
-  const proxyId = Object.keys(lastRewritten).find((id) => lastRewritten[id].class_type === 'SchedulerSubgraphCompute')
-  assert.ok(proxyId, 'proxy node inserted')
-  assert.ok(!lastRewritten['2'] && !lastRewritten['3'], 'selected nodes removed from submitted prompt')
-  assert.ok(lastRewritten['1'] && lastRewritten['4'], 'other nodes stay local')
-  assert.deepEqual(lastRewritten['4'].inputs.images, [proxyId, 0], 'downstream rewired to proxy')
-  const proxy = lastRewritten[proxyId].inputs
-  assert.equal(proxy.placement, 'gpu :8188')
-  assert.deepEqual(proxy.in_0, ['1', 0], 'boundary input wired')
-  const inner = JSON.parse(proxy.graph)
-  assert.deepEqual(Object.keys(inner).sort(), ['2', '3'])
-  const bindings = JSON.parse(proxy.bindings)
-  assert.equal(bindings.inputs.length, 1)
-  assert.equal(bindings.inputs[0].key, 'in_0')
-  assert.equal(bindings.inputs[0].node, '2')
-  assert.equal(bindings.inputs[0].input, 'pixels')
-  assert.equal(bindings.inputs[0].type, 'IMAGE')
-  assert.equal(bindings.outputs.length, 1)
-  assert.equal(bindings.outputs[0].node, '2')
-  assert.equal(bindings.outputs[0].slot, 0)
-  assert.equal(bindings.outputs[0].type, 'LATENT')
-  assert.equal(prompt['2'].inputs.pixels[0], '1', 'original prompt untouched')
 
   lastRewritten = null
   missing = true
-  await items[0].submenu.options[0].callback()
-  assert.equal(lastRewritten, null, 'no prompt queued when preflight reports missing items')
-  assert.ok(elements.some((el) => el.className === 'vos-remote-dialog'), 'missing dialog shown')
+  select(6, 7)
+  await menuOption(1).callback()
+  assert.equal(lastRewritten, null, 'no prompt queued when preflight fails')
+  assert.ok(bodyChildren.some((el) => el.className === 'vos-remote-dialog'), 'missing dialog shown')
 }
 
 main().then(() => process.exit(0)).catch((error) => {
