@@ -2,6 +2,10 @@
 import asyncio
 import json
 import logging
+import lzma
+import re
+import zipfile
+import zlib
 from pathlib import Path
 
 import aiohttp
@@ -48,16 +52,66 @@ def diffusers_ready(path):
     return True
 
 
+_UPSCALE_BODIES = (
+    "body.0.rdb",
+    "layers.0.residual_group",
+    "layers.0.blocks",
+    "layers.0.residual_block",
+)
+_COMPACT_BODY = re.compile(r"body\.\d+\.(?:weight|bias)")
+_TORCH_SUFFIXES = {".pth", ".pt", ".ckpt", ".bin"}
+
+
+def _upscale_layout(keys):
+    keys = {key.removeprefix("module.").removeprefix("_orig_mod.") for key in keys}
+    if {"conv_first.weight", "conv_last.weight"} <= keys and any(
+        key.startswith(_UPSCALE_BODIES) for key in keys
+    ):
+        return True
+    # SRVGGNetCompact (realesr-animevideov3) has only body.N.weight/bias tensors.
+    return bool(keys) and all(_COMPACT_BODY.fullmatch(key) for key in keys)
+
+
+def _upscale_pickle(data):
+    if (b"conv_first.weight" in data and b"conv_last.weight" in data
+            and any(marker.encode() in data for marker in _UPSCALE_BODIES)):
+        return True
+    return all(marker in data for marker in (b"body.0.weight", b"body.0.bias", b"body.2.weight", b"body.2.bias"))
+
+
+def torch_category(file):
+    # PyTorch zip checkpoints keep state-dict key names in data.pkl; legacy pickle saves keep them in the header.
+    try:
+        with zipfile.ZipFile(file) as archive:
+            entry = next((item for item in archive.infolist() if item.filename in {"data.pkl", "archive/data.pkl"}
+                          or item.filename.endswith("/data.pkl")), None)
+            if entry is None or entry.file_size > 16 * 1024 * 1024:
+                return None
+            try:
+                data = archive.read(entry)
+            except (OSError, RuntimeError, ValueError, EOFError, KeyError, zipfile.BadZipFile, zlib.error, lzma.LZMAError):
+                return None
+    except (OSError, RuntimeError, ValueError, EOFError, zipfile.BadZipFile):
+        if file.suffix.lower() not in _TORCH_SUFFIXES:
+            return None
+        try:
+            with file.open("rb") as stream:
+                data = stream.read(16 * 1024 * 1024)
+        except OSError:
+            return None
+    return "upscale_models" if _upscale_pickle(data) else None
+
+
 def infer_category(file):
     """Recognize common single-file layouts without loading tensors."""
     try:
         with file.open("rb") as stream:
             size = int.from_bytes(stream.read(8), "little")
             if not 0 < size <= 8 * 1024 * 1024:
-                return None
+                raise ValueError
             header = json.loads(stream.read(size))
     except (OSError, ValueError):
-        return None
+        return torch_category(file) if file.suffix.lower() in _TORCH_SUFFIXES else None
     if not isinstance(header, dict):
         return None
     keys = [key for key in header if key != "__metadata__"]
@@ -75,6 +129,8 @@ def infer_category(file):
         return "diffusion_models"
     if prefixes("encoder.") and prefixes("decoder.") and prefixes("quant_conv.", "post_quant_conv."):
         return "vae"
+    if _upscale_layout(keys):
+        return "upscale_models"
     return None
 
 
@@ -107,8 +163,12 @@ def catalog_links(models, shared, aliases=()):
             folders = [ALIASES.get(part, part) for part in parts[:-1]]
             category = next((folder for folder in reversed(folders) if folder in CATEGORIES), None)
             # Diffusers shards are not standalone native weights.
-            if category is None and len(parts) == 1 and file.suffix.lower() in {".safetensors", ".sft"}:
-                category = infer_category(resolved)
+            if category is None and len(parts) == 1:
+                try:
+                    category = infer_category(resolved)
+                except Exception:
+                    logging.getLogger(__name__).debug("Cannot classify model file %s", resolved, exc_info=True)
+                    category = None
             if category is None:
                 continue
             name = relative.parts[:-1] if relative.name == "current" else relative.parts
