@@ -21,7 +21,7 @@ WORK = Path(tempfile.mkdtemp(prefix="comfyui-scheduler-"))
 SHARED = WORK / "shared"
 DATA = WORK / "data"
 WORKSPACE = WORK / "workspace"
-for directory in (SHARED, DATA, WORKSPACE / "output"):
+for directory in (SHARED, DATA, WORKSPACE / "output", WORKSPACE / "input"):
     directory.mkdir(parents=True, exist_ok=True)
 
 os.environ.setdefault("VOS_USERINFO_URL", "http://127.0.0.1:1")
@@ -74,6 +74,7 @@ class FakeComfy:
         self.image = image
         self.interrupts = 0
         self.fail = False
+        self.no_images = False
 
     async def handle(self, request):
         if request.path == "/prompt":
@@ -81,10 +82,11 @@ class FakeComfy:
         if request.path == "/history/p1":
             if self.fail:
                 return web.json_response({"p1": {"status": {"completed": False, "status_str": "error"}}})
+            outputs = {} if self.no_images else {"7": {"images": [{"filename": self.image.name,
+                                                                   "subfolder": "", "type": "output"}]}}
             return web.json_response({"p1": {
                 "status": {"completed": True, "status_str": "success"},
-                "outputs": {"7": {"images": [{"filename": self.image.name,
-                                              "subfolder": "", "type": "output"}]}}}})
+                "outputs": outputs}})
         if request.path == "/queue":
             return web.json_response({"queue_running": [], "queue_pending": []})
         if request.path == "/interrupt":
@@ -401,5 +403,122 @@ async def test_drive_credential_is_rejected_when_the_deployment_has_none():
     try:
         assert (await worker.client.get("/scheduler/capabilities",
                                         headers={"Authorization": "Bearer " + "c" * 64})).status == 401
+    finally:
+        await worker.stop()
+
+
+async def test_subgraph_uploads_inputs_and_collects_artifacts():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    artifact = WORKSPACE / "output" / "vos_out_0.pt"
+    artifact.write_bytes(b"result")
+    worker.comfy.no_images = True
+    try:
+        uploaded = await (await worker.client.put(
+            "/scheduler/inputs/vos_in_0.pt?offset=0", headers=AUTH, data=b"input")).json()
+        assert uploaded["received_bytes"] == len(b"input")
+        assert (WORKSPACE / "input" / "vos_in_0.pt").read_bytes() == b"input"
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": GRAPH,
+                  "inputs": ["vos_in_0.pt"], "artifacts": ["vos_out_0.pt"]})
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
+        assert state["status"] == "succeeded"
+        assert state["result"]["outputs"] == ["vos_out_0.pt"]
+        chunk = await (await worker.client.get(
+            f"/scheduler/executions/{attempt_id}/outputs/vos_out_0.pt?offset=0", headers=AUTH)).json()
+        assert __import__("base64").b64decode(chunk["data_b64"]) == b"result"
+        assert not (WORKSPACE / "input" / "vos_in_0.pt").exists()
+        deleted = await worker.client.delete(
+            f"/scheduler/executions/{attempt_id}/outputs/vos_out_0.pt", headers=AUTH)
+        assert deleted.status == 200
+        assert not artifact.exists()
+    finally:
+        artifact.unlink(missing_ok=True)
+        await worker.stop()
+
+
+async def test_subgraph_rejects_unsafe_artifact_names():
+    worker = await make_worker({})
+    try:
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt()}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": GRAPH,
+                  "artifacts": ["../escape.pt"]})
+        assert response.status == 422
+        response = await worker.client.put(
+            "/scheduler/inputs/bad%2Fname.pt?offset=0", headers=AUTH, data=b"x")
+        assert response.status in (404, 422)
+    finally:
+        await worker.stop()
+
+
+async def test_subgraph_reports_missing_artifact_failure():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    worker.comfy.no_images = True
+    try:
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": GRAPH,
+                  "artifacts": ["vos_missing.pt"]})
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
+        assert state["status"] == "failed"
+    finally:
+        await worker.stop()
+
+
+async def test_subgraph_start_failure_cleans_uploaded_input():
+    worker = await make_worker({})
+    try:
+        uploaded = await worker.client.put(
+            "/scheduler/inputs/vos_in_0.pt?offset=0", headers=AUTH, data=b"input")
+        assert uploaded.status == 200
+        assert (WORKSPACE / "input" / "vos_in_0.pt").is_file()
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt()}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": {},
+                  "inputs": ["vos_in_0.pt"]})
+        assert response.status == 422
+        assert not (WORKSPACE / "input" / "vos_in_0.pt").exists()
+    finally:
+        await worker.stop()
+
+
+async def test_subgraph_failed_run_removes_artifacts():
+    artifact = WORKSPACE / "output" / "vos_failed_0.pt"
+    artifact.write_bytes(b"partial")
+    attempt_id = attempt()
+    worker = await make_worker({})
+    worker.comfy.fail = True
+    try:
+        await worker.client.post(f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": GRAPH,
+                  "artifacts": ["vos_failed_0.pt"]})
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
+        assert state["status"] == "failed"
+        assert not artifact.exists()
+    finally:
+        artifact.unlink(missing_ok=True)
+        await worker.stop()
+
+
+async def test_subgraph_start_accepts_large_graph():
+    attempt_id = attempt()
+    worker = await make_worker({})
+    try:
+        graph = {"1": {"class_type": "Fixture", "inputs": {"text": "x" * 70000}}}
+        response = await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/start", headers=AUTH,
+            json={"task_id": "t1", "fence": 1, "model_id": "graph", "parameters": graph})
+        assert response.status == 200
+        await asyncio.wait_for(worker.executions.tasks[attempt_id], timeout=2)
+        state = await (await worker.client.post(
+            f"/scheduler/executions/{attempt_id}/inspect", headers=AUTH, json={})).json()
+        assert state["status"] == "succeeded"
     finally:
         await worker.stop()

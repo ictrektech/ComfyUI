@@ -6,8 +6,10 @@ import json
 import os
 import re
 import stat
+import struct
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -664,5 +666,319 @@ async def test_image_studio_pull_requires_a_same_origin_session():
     try:
         response = await setup.client.post(gateway.BASE + "image-studio/models/flux-dev/pull")
         assert response.status == 403
+    finally:
+        await close(setup)
+
+
+async def test_selection_placements_hides_drive_tokens():
+    setup = await build()
+    try:
+        response = await setup.client.get(PREFIX + "/selection/placements",
+                                         headers={"Sec-Fetch-Site": "same-origin"})
+        assert response.status == 200
+        rows = await response.json()
+        assert rows == [{"deployment_id": DEPLOYMENT, "node_name": "gpu", "profile": "amd-cuda",
+                         "label": f"gpu :{gateway.urlsplit(DRIVE_URL).port}"}]
+    finally:
+        await close(setup)
+
+
+async def test_run_subgraph_uploads_inputs_and_returns_artifacts():
+    seen = {"inputs": {}, "start": {}}
+
+    async def worker_route(request):
+        attempt = request.match_info.get("attempt", "")
+        path = request.path
+        if request.headers.get("Authorization") != "Bearer " + DRIVE_TOKEN:
+            return web.json_response({"reason": "UNAUTHORIZED"}, status=401)
+        if path.startswith("/scheduler/inputs/"):
+            name = path.rsplit("/", 1)[-1]
+            seen["inputs"][name] = seen["inputs"].get(name, b"") + await request.read()
+            return web.json_response({"name": name, "received_bytes": len(seen["inputs"][name])})
+        if path.endswith("/start"):
+            seen["start"] = await request.json()
+            return web.json_response({"attempt_id": attempt, "status": "running"})
+        if path.endswith("/inspect"):
+            return web.json_response({"attempt_id": attempt, "status": "succeeded", "stopped": True,
+                                      "result": {"outputs": ["vos_out.pt"]}})
+        if request.method == "DELETE" and "/outputs/" in path:
+            return web.json_response({"file_id": "vos_out.pt", "deleted": True})
+        if "/outputs/" in path:
+            offset = int(request.query["offset"])
+            payload = b"outdata"
+            chunk = payload[offset:offset + 4]
+            return web.json_response({"file_id": "vos_out.pt", "offset": offset, "size_bytes": len(payload),
+                                      "sha256": "e" * 64, "data_b64": base64.b64encode(chunk).decode()})
+        raise web.HTTPNotFound()
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    upload_id = "a" * 32
+    try:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        headers = {"Authorization": "Bearer " + gateway.INTERNAL}
+        uploaded = await setup.client.put(
+            f"{gateway.BASE}compute/uploads/{upload_id}/vos_in.pt?offset=0",
+            data=b"input-bytes", headers=headers)
+        assert uploaded.status == 200
+        response = await setup.client.post(f"{gateway.BASE}compute/jobs", headers=headers, json={
+            "placement": {"deployment_id": DEPLOYMENT, "endpoint": endpoint, "drive_token": DRIVE_TOKEN},
+            "graph": {"1": {"class_type": "Fixture", "inputs": {}}},
+            "uploads": [{"upload": upload_id, "name": "vos_in.pt"}],
+            "artifacts": ["vos_out.pt"], "timeout": 5})
+        assert response.status == 200
+        body = await response.json()
+        assert body["outputs"] == {"vos_out.pt": base64.b64encode(b"outdata").decode()}
+        assert seen["inputs"] == {"vos_in.pt": b"input-bytes"}
+        assert seen["start"]["inputs"] == ["vos_in.pt"]
+        assert seen["start"]["artifacts"] == ["vos_out.pt"]
+        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+    finally:
+        await close(setup)
+        await server.close()
+
+
+async def test_preflight_lists_missing_nodes_and_models():
+    async def worker_route(request):
+        class_type = request.path.rsplit("/", 1)[-1]
+        if class_type == "CheckpointLoaderSimple":
+            return web.json_response({"CheckpointLoaderSimple": {
+                "input": {"required": {"ckpt_name": [["present.safetensors"], {}]}},
+                "output": ["MODEL", "CLIP", "VAE"]}})
+        return web.json_response({})
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    try:
+        CONTROL["endpoint"] = f"http://127.0.0.1:{server.port}"
+        response = await setup.client.post(
+            PREFIX + "/preflight", headers={"Sec-Fetch-Site": "same-origin"},
+            json={"deployment": DEPLOYMENT, "graph": {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "present.safetensors"}},
+                "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "absent.safetensors"}},
+                "3": {"class_type": "MissingNode", "inputs": {}},
+            }})
+        assert response.status == 200
+        body = await response.json()
+        assert body["ok"] is False
+        assert [entry["class_type"] for entry in body["missing_nodes"]] == ["MissingNode"]
+        assert [(entry["class_type"], entry["input"], entry["value"])
+                for entry in body["missing_models"]] == [
+                    ("CheckpointLoaderSimple", "ckpt_name", "absent.safetensors")]
+    finally:
+        CONTROL.pop("endpoint")
+        await close(setup)
+        await server.close()
+
+
+async def test_run_images_uploads_input_and_returns_saved_images():
+    seen = {"upload": b"", "start": {}}
+
+    async def worker_route(request):
+        attempt = request.match_info.get("attempt", "")
+        path = request.path
+        if request.headers.get("Authorization") != "Bearer " + DRIVE_TOKEN:
+            return web.json_response({"reason": "UNAUTHORIZED"}, status=401)
+        if path == "/upload/image":
+            seen["upload"] = await request.read()
+            return web.json_response({"name": "vos_in.png", "subfolder": "", "type": "input"})
+        if path.endswith("/start"):
+            seen["start"] = await request.json()
+            return web.json_response({"attempt_id": attempt, "status": "running"})
+        if path.endswith("/inspect"):
+            return web.json_response({"attempt_id": attempt, "status": "succeeded", "stopped": True,
+                                      "result": {"outputs": ["image_00.png"]}})
+        if "/outputs/" in path:
+            offset = int(request.query["offset"])
+            payload = b"pngdata"
+            chunk = payload[offset:offset + 4]
+            return web.json_response({"file_id": "image_00.png", "offset": offset, "size_bytes": len(payload),
+                                      "sha256": "e" * 64, "data_b64": base64.b64encode(chunk).decode()})
+        raise web.HTTPNotFound()
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    upload_id = "b" * 32
+    try:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        headers = {"Authorization": "Bearer " + gateway.INTERNAL}
+        uploaded = await setup.client.put(
+            f"{gateway.BASE}compute/uploads/{upload_id}/vos_in.png?offset=0",
+            data=b"pngupload", headers=headers)
+        assert uploaded.status == 200
+        response = await setup.client.post(f"{gateway.BASE}compute/jobs", headers=headers, json={
+            "placement": {"deployment_id": DEPLOYMENT, "endpoint": endpoint, "drive_token": DRIVE_TOKEN},
+            "graph": {"7": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}},
+            "image_inputs": [{"upload": upload_id, "name": "vos_in.png"}], "timeout": 5})
+        assert response.status == 200
+        body = await response.json()
+        assert body["images"] == [base64.b64encode(b"pngdata").decode()]
+        assert b"vos_in.png" in seen["upload"] and b"pngupload" in seen["upload"]
+        assert seen["start"]["parameters"] == {"7": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}}
+        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+    finally:
+        await close(setup)
+        await server.close()
+
+
+async def test_single_file_pth_upscaler_is_projected(tmp_path):
+    shared = tmp_path / "shared"
+    snapshot = shared / "export" / "hf" / "owner" / "esrgan" / "snapshots" / "s1"
+    snapshot.mkdir(parents=True)
+    model = snapshot / "RealESRGAN_x4.pth"
+    with zipfile.ZipFile(model, "w") as archive:
+        archive.writestr("archive/data.pkl", b"conv_first.weight body.0.rdb1.conv1.weight conv_last.weight")
+    (snapshot.parent.parent / "current").symlink_to(snapshot)
+    links = gateway.models.catalog_links([{
+        "status": "ready", "source": "hf",
+        "access_path": "/data/export/hf/owner/esrgan/current"}], shared)
+    assert links == {
+        Path("upscale_models/hf/owner/esrgan/RealESRGAN_x4.pth"): model.resolve()
+    }
+
+
+async def test_single_file_upscaler_layout_variants(tmp_path):
+    prefixed = tmp_path / "prefixed.safetensors"
+    header = json.dumps({"module.conv_first.weight": {}, "module.conv_last.weight": {},
+                         "module.layers.0.residual_group.blocks.0.norm1.weight": {}}).encode()
+    prefixed.write_bytes(len(header).to_bytes(8, "little") + header)
+    assert gateway.models.infer_category(prefixed) == "upscale_models"
+    compact = tmp_path / "anime.pth"
+    with zipfile.ZipFile(compact, "w") as archive:
+        archive.writestr("archive/data.pkl", b"body.0.weight body.0.bias body.1.weight body.2.weight body.2.bias")
+    assert gateway.models.infer_category(compact) == "upscale_models"
+    legacy = tmp_path / "legacy.pth"
+    legacy.write_bytes(b"conv_first.weight body.0.rdb1.conv1.weight conv_last.weight")
+    assert gateway.models.infer_category(legacy) == "upscale_models"
+
+
+async def test_run_job_cleans_uploads_on_bad_request():
+    setup = await build()
+    upload_id = "c" * 32
+    headers = {"Authorization": "Bearer " + gateway.INTERNAL}
+    try:
+        uploaded = await setup.client.put(
+            f"{gateway.BASE}compute/uploads/{upload_id}/vos_in.pt?offset=0",
+            data=b"input", headers=headers)
+        assert uploaded.status == 200
+        response = await setup.client.post(f"{gateway.BASE}compute/jobs", headers=headers, json={
+            "placement": {"deployment_id": DEPLOYMENT, "endpoint": DRIVE_URL, "drive_token": DRIVE_TOKEN},
+            "graph": {"1": {"class_type": "Fixture", "inputs": {}}},
+            "uploads": [{"upload": upload_id, "name": "vos_in.pt"}],
+            "artifacts": ["../escape.pt"]})
+        assert response.status == 400
+        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+    finally:
+        await close(setup)
+
+
+async def test_cleanup_compute_uploads_removes_only_old_directories(tmp_path, monkeypatch):
+    root = tmp_path / "uploads"
+    old = root / ("a" * 32)
+    new = root / ("b" * 32)
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    old_file = old / "vos_in.pt"
+    new_file = new / "vos_in.pt"
+    old_file.write_bytes(b"old")
+    new_file.write_bytes(b"new")
+    old_time = 100
+    os.utime(old_file, (old_time, old_time))
+    monkeypatch.setattr(gateway, "COMPUTE_UPLOADS", root)
+    gateway.cleanup_compute_uploads()
+    assert not old.exists()
+    assert new_file.read_bytes() == b"new"
+
+
+async def test_preflight_accepts_large_json_bodies():
+    async def worker_route(request):
+        class_type = request.path.rsplit("/", 1)[-1]
+        if class_type == "Fixture":
+            return web.json_response({"Fixture": {"input": {"required": {}}}})
+        return web.json_response({})
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    try:
+        CONTROL["endpoint"] = f"http://127.0.0.1:{server.port}"
+        response = await setup.client.post(
+            PREFIX + "/preflight", headers={"Sec-Fetch-Site": "same-origin"},
+            json={"deployment": DEPLOYMENT, "graph": {
+                "1": {"class_type": "Fixture", "inputs": {"text": "x" * 70000}}}})
+        assert response.status == 200
+        body = await response.json()
+        assert body["ok"] is True
+    finally:
+        CONTROL.pop("endpoint")
+        await close(setup)
+        await server.close()
+
+
+async def test_preflight_checks_internal_nodes_for_typed_boundaries():
+    async def worker_route(request):
+        class_type = request.path.rsplit("/", 1)[-1]
+        if class_type == "Fixture":
+            return web.json_response({"Fixture": {"input": {"required": {}}}})
+        return web.json_response({})
+
+    application = web.Application()
+    application.router.add_route("*", "/{tail:.*}", worker_route)
+    server = TestServer(application)
+    await server.start_server()
+    setup = await build()
+    try:
+        CONTROL["endpoint"] = f"http://127.0.0.1:{server.port}"
+        response = await setup.client.post(
+            PREFIX + "/preflight", headers={"Sec-Fetch-Site": "same-origin"},
+            json={"deployment": DEPLOYMENT, "typed": True,
+                  "graph": {"1": {"class_type": "Fixture", "inputs": {}}}})
+        assert response.status == 200
+        body = await response.json()
+        assert body["ok"] is False
+        assert {entry["class_type"] for entry in body["missing_nodes"]} == {
+            "SchedulerSubgraphInput", "SchedulerSubgraphOutput"}
+    finally:
+        CONTROL.pop("endpoint")
+        await close(setup)
+        await server.close()
+
+
+async def test_corrupt_pth_does_not_break_model_classification(tmp_path):
+    model = tmp_path / "bad.pth"
+    with zipfile.ZipFile(model, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("archive/data.pkl", b"x" * 10000)
+    raw = bytearray(model.read_bytes())
+    header = raw.find(b"PK\x03\x04")
+    name_len, extra_len = struct.unpack_from("<HH", raw, header + 26)
+    data_offset = header + 30 + name_len + extra_len
+    for index in range(5):
+        raw[data_offset + 10 + index] ^= 0xFF
+    model.write_bytes(raw)
+    assert gateway.models.infer_category(model) is None
+
+
+async def test_compute_upload_accepts_chunk_larger_than_app_limit():
+    setup = await build()
+    upload_id = "d" * 32
+    headers = {"Authorization": "Bearer " + gateway.INTERNAL}
+    try:
+        content = b"x" * (100 * 1024)
+        response = await setup.client.put(
+            f"{gateway.BASE}compute/uploads/{upload_id}/vos_in.pt?offset=0",
+            data=content, headers=headers)
+        assert response.status == 200
+        assert (gateway.COMPUTE_UPLOADS / upload_id / "vos_in.pt").read_bytes() == content
     finally:
         await close(setup)
