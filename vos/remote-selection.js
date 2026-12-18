@@ -10,6 +10,7 @@
     'UPSCALE_MODEL', 'AUDIO_ENCODER', 'AUDIO_ENCODER_OUTPUT'
   ])
   const SCALAR_TYPES = new Set(['INT', 'FLOAT', 'STRING', 'BOOLEAN', 'COMBO'])
+  const HEAVY_NODE = /sampler|upscale|vae|encode|decode|checkpoint|model|clip|controlnet|lora|diffusion|adapter|segment|interpolat|noise|guider|scheduler|patch|face|depth|pose|tile|mask/i
   const zh = /^zh(?:[-_]|$)/i.test(navigator.language)
   const words = {
     menu: ['在计算节点执行', 'Run on compute node'],
@@ -41,6 +42,12 @@
     toolbarUnbound: ['未绑定计算节点', 'No compute node'],
     toolbarMixed: ['多个远程绑定', 'Multiple remote bindings'],
     toolbarMissing: ['部署不可用', 'Deployment unavailable'],
+    toolbarValid: ['可远程', 'Ready for remote'],
+    completeSelection: ['补全选区', 'Complete selection'],
+    recommendTitle: ['推荐选区', 'Recommended regions'],
+    recommendToggle: ['显示或隐藏推荐选区', 'Show or hide recommended regions'],
+    recommendCard: ['推荐', 'Recommended'],
+    recommendNodes: ['个节点', 'nodes'],
     close: ['关闭', 'Close']
   }
   const t = (key) => words[key][zh ? 0 : 1]
@@ -55,7 +62,16 @@
   let toolbar = null
   let regionLayer = null
   let overlayFrame = 0
+  let recommendations = []
+  let recommendVisible = true
+  let recommendDirty = true
+  let recommendPanelKey = ''
+  let recommendBar = null
+  let recommendPanel = null
+  let recommendToggle = null
+  let graphHooked = false
   const regionElements = new Map()
+  const recommendElements = new Map()
 
   function style() {
     if (document.getElementById('vos-remote-style')) return
@@ -88,8 +104,35 @@
       .vos-remote-toolbar button { padding: 4px 8px; border-radius: 6px; cursor: pointer;
         color: inherit; background: transparent; border: 1px solid var(--border-color, #484e5b); }
       .vos-remote-toolbar button:disabled { opacity: .45; cursor: default; }
-      .vos-remote-toolbar .vos-remote-hint { opacity: .7; }
+      .vos-remote-toolbar .vos-remote-hint { opacity: .7; max-width: min(480px, 46vw);
+        overflow: hidden; text-overflow: ellipsis; }
+      .vos-remote-toolbar button[hidden] { display: none; }
       .vos-remote-layer { position: fixed; inset: 0; pointer-events: none; z-index: 1400; }
+      .vos-remote-recommend-bar { position: fixed; top: 12px; right: 12px; z-index: 1500; display: none;
+        align-items: center; gap: 8px; }
+      .vos-remote-recommend-bar.visible { display: flex; }
+      .vos-remote-recommend-toggle { padding: 6px 10px; border-radius: 8px; cursor: pointer;
+        color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b);
+        border: 1px solid var(--border-color, #484e5b); box-shadow: 0 4px 16px #0006; font-size: 12px; }
+      .vos-remote-recommend-toggle.active { border-color: #d69e2e; color: #f6d365; }
+      .vos-remote-recommend-panel { position: fixed; top: 50px; right: 12px; z-index: 1500; display: none;
+        flex-direction: column; gap: 8px; width: min(320px, 44vw); max-height: 60vh; overflow: auto; }
+      .vos-remote-recommend-panel.visible { display: flex; }
+      .vos-remote-recommend-card { display: flex; flex-direction: column; gap: 2px; text-align: left;
+        padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--fg-color, #e5e5e5);
+        background: var(--comfy-menu-bg, #22242b); border: 1px solid var(--border-color, #484e5b);
+        box-shadow: 0 4px 16px #0005; font-size: 12px; }
+      .vos-remote-recommend-card:hover { border-color: #d69e2e; }
+      .vos-remote-recommend-card strong { font-size: 12px; font-weight: 600; color: #f6d365; }
+      .vos-remote-recommend-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .vos-remote-recommend-card small { opacity: .7; }
+      .vos-remote-recommend { position: fixed; box-sizing: border-box; border: 2px dashed #d69e2e;
+        border-radius: 10px; pointer-events: none; background: rgba(214, 158, 46, .04); }
+      .vos-remote-recommend.active { border-color: #f6d365; background: rgba(214, 158, 46, .12); }
+      .vos-remote-recommend-badge { position: absolute; left: -2px; top: 0; transform: translateY(-100%);
+        pointer-events: auto; max-width: 100%; padding: 2px 8px; border: 0; border-radius: 6px 6px 0 0;
+        color: #fff; background: #8a6a12; font-size: 11px; line-height: 18px; cursor: pointer;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .vos-remote-region { position: fixed; box-sizing: border-box; border: 2px solid;
         border-radius: 8px; pointer-events: none; }
       .vos-remote-region-badge { position: absolute; left: -2px; top: 0; transform: translateY(-100%);
@@ -211,10 +254,214 @@
     return input?.type || null
   }
 
-  function checkType(type) {
-    if (!type || type === '*') return
+  function forbiddenType(type) {
+    if (!type || type === '*') return null
     const parts = String(type).split(',').map((part) => part.trim()).filter(Boolean)
-    if (parts.some((part) => FORBIDDEN_TYPES.has(part))) throw new Error(t('unsupportedType') + type)
+    return parts.find((part) => FORBIDDEN_TYPES.has(part)) || null
+  }
+
+  function checkType(type) {
+    const bad = forbiddenType(type)
+    if (bad) throw new Error(t('unsupportedType') + bad)
+  }
+
+  function isOutputNode(node) {
+    return !!node?.constructor?.nodeData?.output_node
+  }
+
+  function allGraphNodes(currentGraph = graph()) {
+    if (!currentGraph) return []
+    if (Array.isArray(currentGraph._nodes)) return currentGraph._nodes
+    if (Array.isArray(currentGraph.nodes)) return currentGraph.nodes
+    if (typeof currentGraph.getNodes === 'function') return currentGraph.getNodes()
+    return []
+  }
+
+  function getGraphLink(currentGraph, id) {
+    const links = currentGraph?.links
+    if (!links) return null
+    if (typeof links.get === 'function') return links.get(id) || links.get(Number(id)) || null
+    if (Array.isArray(links)) return links.find((link) => link && (link.id === id || String(link.id) === String(id))) || null
+    return links[id] || links[String(id)] || null
+  }
+
+  function graphData(currentGraph = graph()) {
+    const nodes = allGraphNodes(currentGraph)
+    const nodesById = new Map(nodes.map((node) => [String(node.id), node]))
+    const edges = []
+    for (const target of nodes) {
+      const inputs = target.inputs || []
+      for (let slot = 0; slot < inputs.length; slot++) {
+        const input = inputs[slot]
+        if (!input || input.link == null) continue
+        const link = getGraphLink(currentGraph, input.link)
+        if (!link) continue
+        const sourceId = String(link.origin_id ?? link.originId)
+        const sourceSlot = link.origin_slot ?? link.originSlot ?? 0
+        const source = nodesById.get(sourceId)
+        if (!source) continue
+        edges.push({
+          source: sourceId,
+          sourceSlot,
+          target: String(target.id),
+          targetSlot: slot,
+          input: input.name || input.widget?.name || ('in_' + slot),
+          sourceType: source.outputs?.[sourceSlot]?.type || null,
+          targetType: input.type || null
+        })
+      }
+    }
+    return { nodes, nodesById, edges }
+  }
+
+  function analyzeGroup(ids, data = graphData()) {
+    const selected = new Set()
+    for (const value of ids || []) {
+      const id = String(value)
+      const node = data.nodesById.get(id)
+      if (node && !isOutputNode(node)) selected.add(id)
+    }
+    if (!selected.size) return { valid: false, error: t('emptySelection'), inputs: 0, outputs: 0 }
+    const neighbors = new Map([...selected].map((id) => [id, new Set()]))
+    const inputMap = new Map()
+    const outputMap = new Map()
+    for (const edge of data.edges) {
+      const sourceIn = selected.has(edge.source)
+      const targetIn = selected.has(edge.target)
+      if (sourceIn === targetIn) {
+        if (sourceIn) {
+          neighbors.get(edge.source).add(edge.target)
+          neighbors.get(edge.target).add(edge.source)
+        }
+        continue
+      }
+      const bad = forbiddenType(edge.sourceType) || forbiddenType(edge.targetType)
+      if (bad) return { valid: false, error: t('unsupportedType') + bad, inputs: 0, outputs: 0 }
+      if (sourceIn) {
+        const key = edge.source + ':' + edge.sourceSlot
+        if (!outputMap.has(key)) outputMap.set(key, edge)
+      } else {
+        inputMap.set(edge.target + ':' + edge.input, edge)
+      }
+    }
+    let components = 0
+    const seen = new Set()
+    for (const start of selected) {
+      if (seen.has(start)) continue
+      components++
+      if (components > 1) return { valid: false, error: t('disconnected'), inputs: 0, outputs: 0 }
+      const stack = [start]
+      seen.add(start)
+      while (stack.length) {
+        const current = stack.pop()
+        for (const next of neighbors.get(current)) {
+          if (!seen.has(next)) {
+            seen.add(next)
+            stack.push(next)
+          }
+        }
+      }
+    }
+    if (inputMap.size > MAX_INPUTS) return { valid: false, error: t('tooManyInputs'), inputs: inputMap.size, outputs: outputMap.size }
+    if (outputMap.size > MAX_OUTPUTS) return { valid: false, error: t('tooManyOutputs'), inputs: inputMap.size, outputs: outputMap.size }
+    if (!outputMap.size) return { valid: false, error: t('noRegionOutput'), inputs: inputMap.size, outputs: 0 }
+    return { valid: true, error: '', inputs: inputMap.size, outputs: outputMap.size }
+  }
+
+  function closeGroup(initial, data) {
+    const result = new Set(initial)
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const edge of data.edges) {
+        const sourceIn = result.has(edge.source)
+        const targetIn = result.has(edge.target)
+        if (sourceIn === targetIn) continue
+        if (!forbiddenType(edge.sourceType) && !forbiddenType(edge.targetType)) continue
+        if (!sourceIn && targetIn) {
+          if (isOutputNode(data.nodesById.get(edge.source))) return null
+          result.add(edge.source)
+          changed = true
+        } else {
+          if (isOutputNode(data.nodesById.get(edge.target))) return null
+          result.add(edge.target)
+          changed = true
+        }
+      }
+    }
+    return result
+  }
+
+  function completeGroup(ids, data = graphData()) {
+    const base = new Set()
+    for (const value of ids || []) {
+      const id = String(value)
+      const node = data.nodesById.get(id)
+      if (node && !isOutputNode(node)) base.add(id)
+    }
+    if (!base.size) return null
+    const initial = analyzeGroup([...base], data)
+    if (!initial.valid && initial.error === t('disconnected')) return null
+    const result = closeGroup(base, data)
+    if (!result || result.size <= base.size) return null
+    const completed = [...result]
+    const analysis = analyzeGroup(completed, data)
+    if (!analysis.valid) return null
+    return { ids: completed, analysis }
+  }
+
+  function isHeavyNode(node) {
+    return HEAVY_NODE.test(String(node?.type || '') + ' ' + String(node?.title || ''))
+  }
+
+  function candidateSummary(ids, data) {
+    const names = []
+    for (const id of ids) {
+      const node = data.nodesById.get(id)
+      const name = node?.title || node?.type || id
+      if (name && !names.includes(name)) names.push(name)
+    }
+    const shown = names.slice(0, 3).join(' + ')
+    return names.length > 3 ? shown + ' …' : shown
+  }
+
+  function buildCandidate(seedId, data) {
+    const result = closeGroup([seedId], data)
+    if (!result) return null
+    const ids = [...result]
+    const analysis = analyzeGroup(ids, data)
+    if (!analysis.valid) return null
+    const heavy = ids.filter((id) => isHeavyNode(data.nodesById.get(id))).length
+    if (ids.length < 2 && !heavy) return null
+    return {
+      key: ids.slice().sort().join(','),
+      ids,
+      summary: candidateSummary(ids, data),
+      detail: zh
+        ? `${ids.length} 个节点 · ${analysis.inputs} 输入 / ${analysis.outputs} 输出`
+        : `${ids.length} nodes · ${analysis.inputs} in / ${analysis.outputs} out`,
+      score: ids.length * 3 + heavy * 2 - analysis.inputs - analysis.outputs
+    }
+  }
+
+  function computeRecommendations(data = graphData()) {
+    const unique = new Map()
+    for (const node of data.nodes) {
+      if (isOutputNode(node)) continue
+      const candidate = buildCandidate(String(node.id), data)
+      if (candidate && !unique.has(candidate.key)) unique.set(candidate.key, candidate)
+    }
+    const occupied = new Set(regions.flatMap((region) => region.nodes))
+    const sorted = [...unique.values()].sort((a, b) => b.score - a.score || b.ids.length - a.ids.length)
+    const picked = []
+    for (const candidate of sorted) {
+      if (picked.length >= 3) break
+      if (candidate.ids.some((id) => occupied.has(id))) continue
+      if (picked.some((other) => candidate.ids.some((id) => other.ids.includes(id)))) continue
+      picked.push(candidate)
+    }
+    recommendations = picked
+    recommendPanelKey = ''
   }
 
   function newRegionId(existing = regions) {
@@ -264,6 +511,7 @@
     loadedGraph = currentGraph
     regions = normalizeRegions(currentGraph.extra?.vosRemoteRegions)
     toolbarKey = ''
+    recommendDirty = true
   }
 
   function persistRegions() {
@@ -283,6 +531,7 @@
     app()?.canvas?.setDirty?.(true, true)
     const tracker = app()?.extensionManager?.workflow?.activeWorkflow?.changeTracker
     tracker?.captureCanvasState?.()
+    recommendDirty = true
   }
 
   function findRegionForSelection(ids) {
@@ -326,16 +575,20 @@
     updateOverlay()
   }
 
-  function selectRegion(regionId) {
-    const region = regions.find((entry) => entry.id === regionId)
-    if (!region) return
-    const nodes = region.nodes.map(graphNode).filter(Boolean)
+  function selectNodeIds(ids) {
+    const nodes = ids.map(graphNode).filter(Boolean)
     if (!nodes.length) return
     const canvas = app()?.canvas
     if (canvas?.selectItems) canvas.selectItems(nodes)
     else if (canvas) canvas.selectedItems = new Set(nodes)
     toolbarKey = ''
     scheduleOverlay()
+  }
+
+  function selectRegion(regionId) {
+    const region = regions.find((entry) => entry.id === regionId)
+    if (!region) return
+    selectNodeIds(region.nodes)
   }
 
   function ensureToolbar() {
@@ -350,14 +603,19 @@
     select.setAttribute('aria-label', t('toolbarRunOn'))
     const hint = document.createElement('span')
     hint.className = 'vos-remote-hint'
+    const complete = document.createElement('button')
+    complete.type = 'button'
+    complete.textContent = t('completeSelection')
+    complete.hidden = true
     const clear = document.createElement('button')
     clear.type = 'button'
     clear.textContent = t('toolbarClear')
     label.append(labelText, select)
-    toolbar.append(count, label, hint, clear)
+    toolbar.append(count, label, hint, complete, clear)
     toolbar.vosCount = count
     toolbar.vosSelect = select
     toolbar.vosHint = hint
+    toolbar.vosComplete = complete
     toolbar.vosClear = clear
     for (const type of ['pointerdown', 'mousedown', 'click']) {
       toolbar.addEventListener(type, (event) => event.stopPropagation())
@@ -367,6 +625,7 @@
       const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
       const info = findRegionForSelection(ids)
       if (info.state === 'mixed' || info.state === 'none') return
+      if (info.state === 'new' && !analyzeGroup(ids).valid) return
       const placement = placements.find((entry) => entry.deployment_id === select.value) || null
       try {
         if (info.state === 'region') {
@@ -385,6 +644,13 @@
       }
       toolbarKey = ''
       updateOverlay()
+    })
+    complete.addEventListener('click', () => {
+      const canvas = app()?.canvas
+      const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
+      const completion = completeGroup(ids)
+      if (!completion) return
+      selectNodeIds(completion.ids)
     })
     clear.addEventListener('click', () => {
       const canvas = app()?.canvas
@@ -411,9 +677,18 @@
     ensureToolbar()
     const ids = nodes.map((node) => node.id)
     const info = findRegionForSelection(ids)
+    let analysis = null
+    let completion = null
+    if (info.state === 'new') {
+      const data = graphData()
+      analysis = analyzeGroup(ids, data)
+      if (!analysis.valid) completion = completeGroup(ids, data)
+    }
     const key = ids.join(',') + '|' + info.state + '|' + (info.region?.id || '') + '|'
       + (info.region?.deployment_id || '') + '|' + (info.region?.label || '') + '|'
-      + placements.map((placement) => placement.deployment_id + ':' + placement.label).join(',')
+      + placements.map((placement) => placement.deployment_id + ':' + placement.label).join(',') + '|'
+      + (analysis ? `${analysis.valid}:${analysis.error}:${analysis.inputs}:${analysis.outputs}` : '') + '|'
+      + (completion ? completion.ids.slice().sort().join(',') : '')
     if (key === toolbarKey) return
     toolbarKey = key
     toolbar.classList.add('visible')
@@ -436,15 +711,36 @@
       options.push(option)
     }
     toolbar.vosSelect.replaceChildren(...options)
+    toolbar.vosComplete.hidden = !completion
+    toolbar.vosComplete.disabled = !completion
+    if (completion) {
+      toolbar.vosComplete.title = zh
+        ? `补全为 ${completion.ids.length} 个节点的选区`
+        : `Complete selection to ${completion.ids.length} nodes`
+    }
     if (info.state === 'mixed') {
       toolbar.vosSelect.disabled = true
       toolbar.vosSelect.value = ''
       toolbar.vosHint.textContent = t('mixedRegion')
       toolbar.vosClear.disabled = true
+    } else if (info.state === 'new' && analysis && !analysis.valid) {
+      toolbar.vosSelect.disabled = true
+      toolbar.vosSelect.value = ''
+      toolbar.vosHint.textContent = analysis.error
+      toolbar.vosHint.title = analysis.error
+      toolbar.vosClear.disabled = true
     } else {
       toolbar.vosSelect.disabled = false
       toolbar.vosSelect.value = info.region?.deployment_id || ''
-      toolbar.vosHint.textContent = info.state === 'new' ? t('toolbarUnbound') : ''
+      if (info.state === 'new') {
+        const counts = zh
+          ? `${analysis.inputs} 输入 / ${analysis.outputs} 输出`
+          : `${analysis.inputs} in / ${analysis.outputs} out`
+        toolbar.vosHint.textContent = `${t('toolbarUnbound')} · ${t('toolbarValid')} · ${counts}`
+      } else {
+        toolbar.vosHint.textContent = ''
+      }
+      toolbar.vosHint.title = toolbar.vosHint.textContent
       toolbar.vosClear.disabled = info.state !== 'region'
     }
   }
@@ -456,6 +752,20 @@
       document.body.append(regionLayer)
     }
     return regionLayer
+  }
+
+  function nodesBounds(nodes) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const node of nodes) {
+      const bounds = node.getBounding?.() || [node.pos?.[0] ?? node.x ?? 0, node.pos?.[1] ?? node.y ?? 0,
+        node.size?.[0] ?? node.width ?? 0, node.size?.[1] ?? node.height ?? 0]
+      minX = Math.min(minX, bounds[0])
+      minY = Math.min(minY, bounds[1])
+      maxX = Math.max(maxX, bounds[0] + bounds[2])
+      maxY = Math.max(maxY, bounds[1] + bounds[3])
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) return null
+    return { minX, minY, maxX, maxY }
   }
 
   function renderRegionBoxes() {
@@ -470,21 +780,13 @@
     for (const region of regions) {
       const nodes = region.nodes.map(graphNode).filter(Boolean)
       if (!nodes.length) continue
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-      for (const node of nodes) {
-        const bounds = node.getBounding?.() || [node.pos?.[0] ?? node.x ?? 0, node.pos?.[1] ?? node.y ?? 0,
-          node.size?.[0] ?? node.width ?? 0, node.size?.[1] ?? node.height ?? 0]
-        minX = Math.min(minX, bounds[0])
-        minY = Math.min(minY, bounds[1])
-        maxX = Math.max(maxX, bounds[0] + bounds[2])
-        maxY = Math.max(maxY, bounds[1] + bounds[3])
-      }
-      if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) continue
+      const bounds = nodesBounds(nodes)
+      if (!bounds) continue
       const pad = 20
-      const left = rect.left + (minX - pad + offset[0]) * scale
-      const top = rect.top + (minY - pad + offset[1]) * scale
-      const width = (maxX - minX + pad * 2) * scale
-      const height = (maxY - minY + pad * 2) * scale
+      const left = rect.left + (bounds.minX - pad + offset[0]) * scale
+      const top = rect.top + (bounds.minY - pad + offset[1]) * scale
+      const width = (bounds.maxX - bounds.minX + pad * 2) * scale
+      const height = (bounds.maxY - bounds.minY + pad * 2) * scale
       let element = regionElements.get(region.id)
       if (!element) {
         element = document.createElement('div')
@@ -524,10 +826,182 @@
     }
   }
 
+  function ensureRecommendUI() {
+    if (recommendBar) return
+    recommendBar = document.createElement('div')
+    recommendBar.className = 'vos-remote-recommend-bar'
+    const toggle = document.createElement('button')
+    toggle.type = 'button'
+    toggle.className = 'vos-remote-recommend-toggle'
+    toggle.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      recommendVisible = !recommendVisible
+      recommendDirty = true
+      toolbarKey = ''
+      updateOverlay()
+    })
+    recommendBar.append(toggle)
+    recommendPanel = document.createElement('div')
+    recommendPanel.className = 'vos-remote-recommend-panel'
+    recommendToggle = toggle
+    for (const element of [recommendBar, recommendPanel]) {
+      for (const type of ['pointerdown', 'mousedown', 'click']) {
+        element.addEventListener(type, (event) => event.stopPropagation())
+      }
+    }
+    document.body.append(recommendBar)
+    document.body.append(recommendPanel)
+  }
+
+  function centerNodes(nodes) {
+    const canvas = app()?.canvas
+    if (!canvas?.ds || !canvas?.canvas?.getBoundingClientRect || !nodes?.length) return
+    const bounds = nodesBounds(nodes)
+    const rect = canvas.canvas.getBoundingClientRect()
+    if (!bounds || !rect?.width || !rect?.height || !Array.isArray(canvas.ds.offset)) return
+    const scale = canvas.ds.scale || 1
+    canvas.ds.offset[0] = rect.width / (2 * scale) - (bounds.minX + bounds.maxX) / 2
+    canvas.ds.offset[1] = rect.height / (2 * scale) - (bounds.minY + bounds.maxY) / 2
+    canvas.setDirty?.(true, true)
+  }
+
+  function selectCandidate(candidate) {
+    const nodes = candidate.ids.map(graphNode).filter(Boolean)
+    selectNodeIds(candidate.ids)
+    centerNodes(nodes)
+  }
+
+  function renderRecommendUI() {
+    ensureRecommendUI()
+    const has = recommendations.length > 0
+    if (!has) {
+      recommendBar.classList.remove('visible')
+      recommendPanel.classList.remove('visible')
+      if (recommendPanelKey !== '' || recommendPanel.children.length) recommendPanel.replaceChildren()
+      for (const [id, element] of recommendElements) {
+        element.remove()
+        recommendElements.delete(id)
+      }
+      recommendPanelKey = ''
+      return
+    }
+    recommendBar.classList.add('visible')
+    recommendToggle.textContent = `${t('recommendTitle')} (${recommendations.length})`
+    recommendToggle.title = t('recommendToggle')
+    recommendToggle.setAttribute('aria-expanded', String(recommendVisible))
+    if (recommendVisible) recommendToggle.classList.add('active')
+    else recommendToggle.classList.remove('active')
+    if (recommendVisible) recommendPanel.classList.add('visible')
+    else recommendPanel.classList.remove('visible')
+    if (!recommendVisible) {
+      if (recommendPanel.children.length) recommendPanel.replaceChildren()
+      recommendPanelKey = ''
+      renderRecommendBoxes()
+      return
+    }
+    const key = recommendations.map((candidate) => candidate.key).join('|')
+    if (key !== recommendPanelKey) {
+      recommendPanelKey = key
+      const cards = recommendations.map((candidate, index) => {
+        const card = document.createElement('button')
+        card.type = 'button'
+        card.className = 'vos-remote-recommend-card'
+        const title = document.createElement('strong')
+        title.textContent = `${t('recommendCard')} ${index + 1} · ${candidate.ids.length} ${t('recommendNodes')}`
+        const summary = document.createElement('span')
+        summary.textContent = candidate.summary
+        const detail = document.createElement('small')
+        detail.textContent = candidate.detail
+        card.append(title, summary, detail)
+        card.addEventListener('click', (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          selectCandidate(candidate)
+        })
+        card.addEventListener('mouseenter', () => {
+          recommendElements.get(candidate.key)?.classList.add('active')
+        })
+        card.addEventListener('mouseleave', () => {
+          recommendElements.get(candidate.key)?.classList.remove('active')
+        })
+        return card
+      })
+      recommendPanel.replaceChildren(...cards)
+    }
+    renderRecommendBoxes()
+  }
+
+  function renderRecommendBoxes() {
+    if (!recommendVisible) {
+      for (const [id, element] of recommendElements) {
+        element.remove()
+        recommendElements.delete(id)
+      }
+      return
+    }
+    const canvas = app()?.canvas
+    const currentGraph = graph()
+    if (!canvas?.canvas || !currentGraph) return
+    const rect = canvas.canvas.getBoundingClientRect()
+    const scale = canvas.ds?.scale || 1
+    const offset = canvas.ds?.offset || [0, 0]
+    const layer = ensureRegionLayer()
+    const seen = new Set()
+    for (const candidate of recommendations) {
+      const nodes = candidate.ids.map(graphNode).filter(Boolean)
+      if (!nodes.length) continue
+      const bounds = nodesBounds(nodes)
+      if (!bounds) continue
+      const pad = 16
+      const left = rect.left + (bounds.minX - pad + offset[0]) * scale
+      const top = rect.top + (bounds.minY - pad + offset[1]) * scale
+      const width = (bounds.maxX - bounds.minX + pad * 2) * scale
+      const height = (bounds.maxY - bounds.minY + pad * 2) * scale
+      let element = recommendElements.get(candidate.key)
+      if (!element) {
+        element = document.createElement('div')
+        element.className = 'vos-remote-recommend'
+        const badge = document.createElement('button')
+        badge.type = 'button'
+        badge.className = 'vos-remote-recommend-badge'
+        badge.addEventListener('click', (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          selectCandidate(candidate)
+        })
+        element.append(badge)
+        layer.append(element)
+        recommendElements.set(candidate.key, element)
+      }
+      seen.add(candidate.key)
+      element.style.left = `${left}px`
+      element.style.top = `${top}px`
+      element.style.width = `${width}px`
+      element.style.height = `${height}px`
+      const badge = element.firstChild
+      if (badge) {
+        badge.textContent = `${t('recommendTitle')} · ${candidate.ids.length} ${t('recommendNodes')}`
+        badge.title = candidate.summary
+      }
+    }
+    for (const [id, element] of recommendElements) {
+      if (!seen.has(id)) {
+        element.remove()
+        recommendElements.delete(id)
+      }
+    }
+  }
+
   function updateOverlay() {
     loadRegions()
+    if (recommendDirty) {
+      recommendDirty = false
+      computeRecommendations()
+    }
     renderToolbar()
     renderRegionBoxes()
+    renderRecommendUI()
   }
 
   function scheduleOverlay() {
@@ -566,6 +1040,19 @@
     const poll = setInterval(() => {
       if (hookCanvas() || ++tries > 120) clearInterval(poll)
     }, 250)
+  }
+
+  function hookGraphEvents() {
+    if (graphHooked) return true
+    const api = window.comfyAPI?.api?.api
+    if (!api?.addEventListener) return false
+    api.addEventListener('graphChanged', () => {
+      recommendDirty = true
+      toolbarKey = ''
+      scheduleOverlay()
+    })
+    graphHooked = true
+    return true
   }
 
   function needsTypedTransport(outputs, inputs) {
@@ -771,6 +1258,7 @@
   function installQueueWrapper() {
     const api = window.comfyAPI?.api?.api
     if (!api || typeof api.queuePrompt !== 'function') return false
+    hookGraphEvents()
     if (api.queuePrompt.__vosRemote) return true
     const original = api.queuePrompt
     const wrapped = async function (number, data, options) {
@@ -871,6 +1359,7 @@
     clearInterval(timer)
     timer = undefined
     style()
+    hookGraphEvents()
     refreshPlacements()
     setInterval(refreshPlacements, 30000)
     installQueueWrapperWithRetry()

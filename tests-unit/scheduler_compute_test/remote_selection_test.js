@@ -52,7 +52,7 @@ const document = {
   getElementById: () => null,
   createElement: makeElement,
   head: { append(element) { headChildren.push(element) } },
-  body: { append(element) { bodyChildren.push(element) } }
+  body: { append(...elements) { bodyChildren.push(...elements) } }
 }
 global.document = document
 Object.defineProperty(global, 'navigator', { value: { language: 'en-US' }, configurable: true })
@@ -79,20 +79,23 @@ global.fetch = async (url, options) => {
 
 let extension = null
 let lastRewritten = null
-const api = {}
+const api = {
+  events: {},
+  addEventListener(type, listener) { this.events[type] = listener }
+}
 const node = (id, type, inputs, outputs, bounds = [0, 0, 120, 60]) => ({
   id, type, title: type, inputs, outputs, pos: [bounds[0], bounds[1]], size: [bounds[2], bounds[3]],
   getBounding: () => bounds, constructor: { nodeData: {} }
 })
 const nodes = {
   '1': node(1, 'LoadImage', [], [{ type: 'IMAGE' }], [0, 0, 100, 50]),
-  '2': node(2, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE' }, { name: 'vae', type: 'VAE' }], [{ type: 'LATENT' }], [200, 0, 120, 60]),
+  '2': node(2, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE', link: 1 }, { name: 'vae', type: 'VAE', link: 2 }], [{ type: 'LATENT' }], [200, 0, 120, 60]),
   '3': node(3, 'CheckpointLoaderSimple', [], [{ type: 'MODEL' }, { type: 'CLIP' }, { type: 'VAE' }], [200, 100, 120, 60]),
-  '4': node(4, 'SaveImage', [{ name: 'images', type: 'IMAGE' }], [], [400, 0, 120, 60]),
+  '4': node(4, 'SaveImage', [{ name: 'images', type: 'IMAGE', link: 3 }], [], [400, 0, 120, 60]),
   '5': node(5, 'LoadImage', [], [{ type: 'IMAGE' }], [0, 300, 100, 50]),
-  '6': node(6, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE' }, { name: 'vae', type: 'VAE' }], [{ type: 'LATENT' }], [200, 300, 120, 60]),
+  '6': node(6, 'VAEEncode', [{ name: 'pixels', type: 'IMAGE', link: 4 }, { name: 'vae', type: 'VAE', link: 5 }], [{ type: 'LATENT' }], [200, 300, 120, 60]),
   '7': node(7, 'CheckpointLoaderSimple', [], [{ type: 'MODEL' }, { type: 'CLIP' }, { type: 'VAE' }], [200, 400, 120, 60]),
-  '8': node(8, 'SaveImage', [{ name: 'images', type: 'IMAGE' }], [], [400, 300, 120, 60])
+  '8': node(8, 'SaveImage', [{ name: 'images', type: 'IMAGE', link: 6 }], [], [400, 300, 120, 60])
 }
 const prompt = {
   '1': { class_type: 'LoadImage', inputs: { image: 'cat.png' } },
@@ -106,6 +109,15 @@ const prompt = {
 }
 const graph = {
   extra: {},
+  _nodes: Object.values(nodes),
+  links: {
+    1: { origin_id: 1, origin_slot: 0, target_id: 2, target_slot: 0 },
+    2: { origin_id: 3, origin_slot: 2, target_id: 2, target_slot: 1 },
+    3: { origin_id: 2, origin_slot: 0, target_id: 4, target_slot: 0 },
+    4: { origin_id: 5, origin_slot: 0, target_id: 6, target_slot: 0 },
+    5: { origin_id: 7, origin_slot: 2, target_id: 6, target_slot: 1 },
+    6: { origin_id: 6, origin_slot: 0, target_id: 8, target_slot: 0 }
+  },
   getNodeById: (id) => nodes[String(id)],
   change() {}
 }
@@ -144,6 +156,34 @@ function menuOption(placementIndex = 0) {
 async function main() {
   await delay(120)
   assert.ok(extension, 'extension registered')
+  const recommendBar = bodyChildren.find((element) => element.className === 'vos-remote-recommend-bar')
+  const recommendPanel = bodyChildren.find((element) => element.className === 'vos-remote-recommend-panel')
+  const layer = bodyChildren.find((element) => element.className === 'vos-remote-layer')
+  assert.ok(recommendBar.classList.contains('visible'), 'recommend bar visible')
+  assert.ok(recommendPanel.classList.contains('visible'), 'recommend panel visible')
+  assert.equal(recommendPanel.children.length, 2, 'two recommended regions')
+  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 2)
+
+  recommendPanel.children[0].click()
+  await delay(30)
+  assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['2', '3'])
+  let toolbar = bodyChildren.find((element) => element.className === 'vos-remote-toolbar')
+  assert.ok(toolbar.classList.contains('visible'))
+  assert.equal(toolbar.vosSelect.disabled, false)
+  assert.ok(toolbar.vosHint.textContent.includes('Ready for remote'))
+  assert.equal(toolbar.vosComplete.hidden, true)
+
+  select(2)
+  await delay(30)
+  assert.equal(toolbar.vosSelect.disabled, true)
+  assert.ok(toolbar.vosHint.textContent.includes('VAE'))
+  assert.equal(toolbar.vosComplete.hidden, false)
+  toolbar.vosComplete.click()
+  await delay(30)
+  assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['2', '3'])
+  assert.equal(toolbar.vosSelect.disabled, false)
+  assert.equal(toolbar.vosComplete.hidden, true)
+
   select(2, 3)
   setTimeout(() => {
     api.queuePrompt = async (number, data) => {
@@ -166,7 +206,17 @@ async function main() {
   assert.deepEqual(graph.extra.vosRemoteRegions[0].nodes, ['2', '3'])
 
   await delay(30)
-  const toolbar = bodyChildren.find((element) => element.className === 'vos-remote-toolbar')
+  assert.equal(recommendPanel.children.length, 1, 'bound region is no longer recommended')
+  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 1)
+  const recommendToggle = recommendBar.children[0]
+  recommendToggle.click()
+  assert.equal(recommendPanel.classList.contains('visible'), false)
+  assert.equal(recommendPanel.children.length, 0)
+  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 0)
+  recommendToggle.click()
+  assert.equal(recommendPanel.classList.contains('visible'), true)
+  assert.equal(recommendPanel.children.length, 1)
+  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 1)
   assert.ok(toolbar && toolbar.classList.contains('visible'))
   assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
   toolbar.vosSelect.value = 'b'.repeat(32)
@@ -190,6 +240,10 @@ async function main() {
   assert.deepEqual(lastRewritten['8'].inputs.images, [proxyB, 0])
   assert.equal(graph.extra.vosRemoteRegions.length, 2)
   assert.equal(preflightBodies.at(-1).typed, true)
+  await delay(30)
+  assert.equal(recommendBar.classList.contains('visible'), false, 'recommend bar hides with no candidates')
+  assert.equal(recommendPanel.children.length, 0)
+  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 0)
 
   lastRewritten = null
   missing = true
