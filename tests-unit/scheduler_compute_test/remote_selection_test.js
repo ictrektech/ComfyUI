@@ -237,8 +237,7 @@ async function main() {
   assert.equal(byClass('vos-remote-layer'), undefined, 'no DOM overlay layer')
   assert.equal(byClass('vos-remote-recommend-bar'), undefined, 'no fixed recommendation bar')
   let ops = drawNow()
-  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 4, 'two canvas frames with labels')
-  assert.equal(ops.filter((op) => op[0] === 'fillText' && op[1].includes('Recommended regions')).length, 2)
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0, 'markers hidden by default')
 
   select(2)
   await delay(30)
@@ -252,7 +251,15 @@ async function main() {
   assert.ok(recommendPanel && recommendPanel.classList.contains('visible'), 'recommend popover visible')
   let header = recommendPanel.children.find((element) => element.className === 'vos-remote-recommend-header')
   let toggleButton = header.children[1]
-  assert.equal(toggleButton.className, 'vos-remote-recommend-toggle-button')
+  assert.equal(toggleButton.children[1].textContent, 'Show markers')
+  assert.ok(toggleButton.children[0].className.includes('lucide--eye'))
+  toggleButton.click()
+  await delay(20)
+  ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 4, 'two canvas frames with labels')
+  assert.equal(ops.filter((op) => op[0] === 'fillText' && op[1].includes('Recommended regions')).length, 2)
+  header = recommendPanel.children.find((element) => element.className === 'vos-remote-recommend-header')
+  toggleButton = header.children[1]
   assert.equal(toggleButton.children[1].textContent, 'Hide markers')
   assert.ok(toggleButton.children[0].className.includes('lucide--eye-off'))
   let cards = recommendPanel.children.filter((element) => element.className === 'vos-remote-recommend-card')

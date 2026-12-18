@@ -67,7 +67,7 @@
   let toolbar = null
   let overlayFrame = 0
   let recommendations = []
-  let recommendVisible = true
+  let recommendVisible = false
   let recommendDirty = true
   let recommendPanelKey = ''
   let recommendPanel = null
@@ -1545,6 +1545,7 @@
           nativeRegionGroups.clear()
           nativeGroupFits.clear()
           recommendHoverKey = ''
+          recommendVisible = false
           loadRegions(true)
           toolbarKey = ''
           recommendPanelKey = ''
