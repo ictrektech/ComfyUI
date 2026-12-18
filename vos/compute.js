@@ -1,4 +1,4 @@
-// Node deployment panel for the ComfyUI sidebar, opened as a dialog.
+// Node deployment panel rendered in the ComfyUI sidebar.
 (() => {
   const base = '/app/com.ictrek.comfyui/'
   const zh = /^zh(?:[-_]|$)/i.test(navigator.language)
@@ -76,46 +76,129 @@
 
   const style = document.createElement('style')
   style.textContent = `
-    .vos-compute { display: flex; flex-direction: column; gap: .7rem; padding: .6rem; font-size: 13px; }
-    .vos-compute section { display: flex; flex-direction: column; gap: .5rem;
-      border: 1px solid var(--border-color, #484e5b); border-radius: 8px; padding: 10px 12px; }
-    .vos-compute h3 { display: flex; align-items: center; justify-content: space-between; gap: .5rem;
-      margin: 0; font-size: 13px; font-weight: 600; }
+    .vos-compute-shell {
+      --vos-panel: var(--background, var(--p-surface-900, #1b1b1b));
+      --vos-surface: color-mix(in srgb, var(--vos-panel) 94%, var(--foreground, #fff));
+      --vos-surface-2: color-mix(in srgb, var(--vos-panel) 97%, var(--foreground, #fff));
+      --vos-border: color-mix(in srgb, var(--vos-panel) 88%, var(--foreground, #fff));
+      --vos-text: var(--foreground, var(--p-text-color, #f4f5f7));
+      --vos-muted: var(--muted-foreground, var(--p-text-muted-color, #a0a0a0));
+      --vos-control: var(--p-surface-600, #4b4c50);
+      --vos-success: #4a7c4a;
+      --vos-danger: #7c4a4a;
+      display: flex; flex-direction: column; min-height: 100%; font-size: 12px;
+      color: var(--vos-text); background: var(--vos-panel);
+    }
+    .vos-compute-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center;
+      justify-content: space-between; gap: 8px; height: 36px; padding: 0 10px;
+      background: var(--vos-panel); border-bottom: 1px solid var(--vos-border); }
+    .vos-compute-header h2 { margin: 0; font-size: 11px; font-weight: 500; letter-spacing: .04em;
+      text-transform: uppercase; color: var(--vos-text); }
+    .vos-compute-header button { display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 24px; padding: 0; color: var(--vos-muted); background: transparent;
+      border: 0; border-radius: 4px; cursor: pointer; }
+    .vos-compute-header button:hover { color: var(--vos-text);
+      background: color-mix(in srgb, var(--vos-control) 45%, transparent); }
+    .vos-compute { display: flex; flex-direction: column; gap: 12px; padding: 12px; min-width: 0; }
+    .vos-compute section { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 10px;
+      border-radius: 8px; background: var(--vos-surface); border: 1px solid var(--vos-border);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+    .vos-compute h3 { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin: 0; font-size: 12px; font-weight: 600; color: var(--vos-text); }
+    .vos-section-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .vos-section-icon { font-size: 14px; color: var(--vos-muted); opacity: .9; }
     .vos-compute p { margin: 0; }
-    .vos-compute .muted { opacity: .7; }
-    .vos-compute .fields { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
-    .vos-compute label { display: flex; flex-direction: column; gap: .2rem; font-size: 12px; }
-    .vos-compute input { padding: .3rem .4rem; font: inherit; color: inherit; border-radius: 6px;
-      border: 1px solid var(--border-color, #484e5b); background: var(--comfy-input-bg, #1b1d23); }
-    .vos-compute table { width: 100%; border-collapse: collapse; }
-    .vos-compute th { padding: .3rem .4rem; font-size: 12px; font-weight: 600; text-align: left; opacity: .8;
-      white-space: nowrap; border-bottom: 1px solid var(--border-color, #484e5b); }
-    .vos-compute td { padding: .35rem .4rem; vertical-align: middle; overflow-wrap: anywhere;
-      border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
-    .vos-compute tbody tr:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
-    .vos-compute .empty { opacity: .7; }
-    .vos-compute .actions { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; justify-content: flex-end; }
-    .vos-compute .actions input, .vos-compute .actions select { width: 10rem; }
-    .vos-compute select { padding: .3rem .4rem; font: inherit; color: inherit; border-radius: 6px;
-      border: 1px solid var(--border-color, #484e5b); background: var(--comfy-input-bg, #1b1d23); }
-    .vos-compute button { padding: .25rem .6rem; font: inherit; color: inherit; cursor: pointer; border-radius: 6px;
-      border: 1px solid var(--border-color, #484e5b); background: var(--comfy-input-bg, #2c3038); }
-    .vos-compute button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
-    .vos-compute button.primary { color: #fff; border-color: transparent; background: var(--p-primary-color, #196ac8); }
-    .vos-compute button.danger { color: #e05c5c; border-color: color-mix(in srgb, #e05c5c 45%, transparent); }
-    .vos-compute .row { display: flex; gap: .4rem; align-items: center; }
-    .vos-compute .error { color: #e05c5c; }
-    .vos-compute .ok { color: #4caf50; }
-    .vos-compute .footer { display: flex; justify-content: flex-end; padding-top: .2rem; }
-    .vos-dialog { padding: 0; width: min(760px, 92vw); max-height: 86vh; overflow: auto; border-radius: 12px;
-      color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b); border: 1px solid var(--border-color, #484e5b); }
-    .vos-dialog::backdrop { background: #0007; }
-    .vos-dialog > header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center;
-      justify-content: space-between; gap: 1rem; padding: 12px 16px; background: inherit;
-      border-bottom: 1px solid var(--border-color, #484e5b); }
-    .vos-dialog > header h2 { margin: 0; font-size: 15px; font-weight: 600; }
-    .vos-dialog > header button { padding: .1rem .35rem; font-size: 15px; cursor: pointer; color: inherit;
-      background: transparent; border: 0; }
+    .vos-compute .muted { color: var(--vos-muted); font-size: 11px; line-height: 1.4; }
+    .vos-compute .status { align-self: stretch; display: flex; align-items: center; justify-content: center;
+      gap: 6px; padding: 5px 10px; border-radius: 4px; font-size: 11px; line-height: 1.2;
+      color: var(--vos-muted); background: color-mix(in srgb, var(--vos-control) 30%, transparent);
+      border: 1px solid color-mix(in srgb, var(--vos-border) 70%, transparent); }
+    .vos-compute .status:empty { display: none; }
+    .vos-compute .status::before { content: ''; width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor; opacity: .8; }
+    .vos-compute .status.vos-status-ok { color: #6bd06b;
+      border-color: color-mix(in srgb, var(--vos-success) 55%, transparent); }
+    .vos-compute .status.vos-status-warn { color: #f0ad4e;
+      border-color: color-mix(in srgb, #f0ad4e 45%, transparent); }
+    .vos-compute .status.vos-status-loading::before { animation: vos-pulse 1.2s ease-in-out infinite; }
+    @keyframes vos-pulse {
+      0%, 100% { opacity: 1; transform: scale(.85); }
+      50% { opacity: .35; transform: scale(1.15); }
+    }
+    .vos-compute .fields { display: grid; grid-template-columns: 1fr; gap: 8px; }
+    .vos-compute label { display: flex; flex-direction: column; gap: 4px; min-width: 0;
+      font-size: 11px; font-weight: 500; color: var(--vos-muted); }
+    .vos-compute input, .vos-compute select { box-sizing: border-box; min-width: 0; width: 100%; height: 28px;
+      padding: 0 8px; font: inherit; font-size: 12px; color: var(--vos-text); outline: none;
+      border-radius: 4px; border: 1px solid var(--vos-border);
+      background: var(--vos-surface-2); transition: border-color .2s, box-shadow .2s; }
+    .vos-compute input::placeholder { color: var(--vos-muted); opacity: .75; }
+    .vos-compute input:focus, .vos-compute select:focus {
+      border-color: var(--primary, #3b82f6); box-shadow: 0 0 0 1px var(--primary, #3b82f6); }
+    .vos-list { display: flex; flex-direction: column; gap: 8px; }
+    .vos-item { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 8px 10px;
+      border-radius: 4px; background: var(--vos-surface-2);
+      border: 1px solid color-mix(in srgb, var(--vos-border) 80%, transparent);
+      transition: background-color .2s ease, border-color .2s ease; }
+    .vos-item:hover { background: color-mix(in srgb, var(--vos-surface-2) 92%, var(--vos-text));
+      border-color: color-mix(in srgb, var(--vos-border) 65%, var(--vos-text)); }
+    .vos-item-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+    .vos-item-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .vos-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12px; font-weight: 600; color: var(--vos-text); }
+    .vos-item-detail { overflow-wrap: anywhere; font-size: 11px; line-height: 1.35;
+      color: var(--vos-muted); }
+    .vos-item-main .vos-item-detail { display: -webkit-box; -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2; overflow: hidden; }
+    .vos-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }
+    .vos-badge { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; max-width: 48%;
+      padding: 1px 6px; border-radius: 4px; font-size: 10px; line-height: 15px; font-weight: 500;
+      color: var(--vos-muted); background: color-mix(in srgb, var(--vos-control) 40%, transparent);
+      border: 1px solid color-mix(in srgb, var(--vos-border) 75%, transparent);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vos-state::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+    .vos-tone-ok { color: #6bd06b; border-color: color-mix(in srgb, var(--vos-success) 55%, transparent);
+      background: color-mix(in srgb, var(--vos-success) 22%, transparent); }
+    .vos-tone-warn { color: #f0ad4e; border-color: color-mix(in srgb, #f0ad4e 45%, transparent);
+      background: color-mix(in srgb, #f0ad4e 14%, transparent); }
+    .vos-tone-danger { color: #e38888; border-color: color-mix(in srgb, var(--vos-danger) 65%, transparent);
+      background: color-mix(in srgb, var(--vos-danger) 24%, transparent); }
+    .vos-deployment { flex-direction: column; align-items: stretch; }
+    .vos-deployment .vos-item-line { justify-content: space-between; }
+    .vos-deployment .vos-badge { max-width: 60%; }
+    .vos-item-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .vos-deployment > .vos-item-actions { margin-top: 2px; }
+    .vos-compute .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+    .vos-compute .row button { min-width: 64px; }
+    .vos-compute .error:empty, .vos-compute .ok:empty { display: none; }
+    .vos-compute .error { color: #e38888; }
+    .vos-compute .error:not(:empty), .vos-compute .ok:not(:empty) { padding: 6px 8px;
+      border-radius: 4px; font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
+    .vos-compute .error:not(:empty) {
+      background: color-mix(in srgb, var(--vos-danger) 24%, transparent);
+      border: 1px solid color-mix(in srgb, var(--vos-danger) 60%, transparent); }
+    .vos-compute .ok { color: #6bd06b; }
+    .vos-compute .ok:not(:empty) {
+      background: color-mix(in srgb, var(--vos-success) 22%, transparent);
+      border: 1px solid color-mix(in srgb, var(--vos-success) 50%, transparent); }
+    .vos-empty { padding: 16px 10px; border-radius: 4px; text-align: center; font-size: 11px;
+      line-height: 1.45; color: var(--vos-muted); background: transparent;
+      border: 1px dashed color-mix(in srgb, var(--vos-border) 85%, transparent); }
+    .vos-compute button { display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 26px; padding: 0 12px; font: inherit; font-size: 11px; font-weight: 500; line-height: 1;
+      color: #fff; cursor: pointer; white-space: nowrap; border: 0; border-radius: 4px;
+      background: var(--vos-control); transition: filter .2s, opacity .2s; }
+    .vos-compute button:hover { filter: brightness(1.18); }
+    .vos-compute button:disabled { opacity: .6; cursor: not-allowed; }
+    .vos-compute button:focus-visible { outline: 2px solid var(--primary, #3b82f6); outline-offset: 1px; }
+    .vos-compute button.primary { background: var(--vos-success); }
+    .vos-compute button.danger { background: var(--vos-danger); }
+    .vos-compute h3 button { height: 22px; padding: 0 8px; font-size: 10.5px; }
+    .vos-icon { font-size: 13px; line-height: 1; flex-shrink: 0; }
+    @media (prefers-reduced-motion: reduce) {
+      .vos-compute .status.vos-status-loading::before { animation: none; }
+      .vos-compute button, .vos-item, .vos-compute input, .vos-compute select { transition: none; }
+    }
   `
   document.head.append(style)
 
@@ -138,58 +221,78 @@
     return result
   }
 
-  function cell(row, text) {
-    const td = document.createElement('td')
-    td.textContent = text
-    row.append(td)
-    return td
+  function makeButton(className, iconName, label, onClick) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    if (className) button.className = className
+    const icon = document.createElement('i')
+    icon.className = `vos-icon icon-[lucide--${iconName}]`
+    icon.setAttribute('aria-hidden', 'true')
+    const text = document.createElement('span')
+    text.textContent = label
+    button.append(icon, text)
+    if (onClick) button.onclick = onClick
+    return button
   }
 
-  function head(table, labels) {
-    const thead = document.createElement('thead')
-    const row = document.createElement('tr')
-    for (const label of labels) {
-      const th = document.createElement('th')
-      th.textContent = label
-      row.append(th)
-    }
-    thead.append(row)
-    table.prepend(thead)
-  }
-
-  function row(body) {
-    const tr = document.createElement('tr')
-    body.append(tr)
-    return tr
-  }
-
-  function section(title) {
+  function section(title, iconName) {
     const box = document.createElement('section')
     const heading = document.createElement('h3')
-    const label = document.createTextNode(title)
-    heading.append(label)
+    const group = document.createElement('span')
+    group.className = 'vos-section-title'
+    const icon = document.createElement('i')
+    icon.className = `vos-section-icon icon-[lucide--${iconName}]`
+    icon.setAttribute('aria-hidden', 'true')
+    const label = document.createElement('span')
+    label.textContent = title
+    group.append(icon, label)
+    heading.append(group)
     box.append(heading)
     return { box, heading, label }
   }
 
-  function emptyRow(body, text, columns) {
-    const cellNode = document.createElement('td')
-    cellNode.colSpan = columns
-    cellNode.className = 'empty'
-    cellNode.textContent = text
-    row(body).append(cellNode)
+  function emptyState(text) {
+    const empty = document.createElement('div')
+    empty.className = 'vos-empty'
+    empty.textContent = text
+    return empty
+  }
+
+  function stateTone(state) {
+    if (state === 'running') return 'ok'
+    if (state === 'failed' || state === 'cleanup_failed') return 'danger'
+    if (state === 'pending' || state === 'stopping' || state === 'deleting') return 'warn'
+    return 'muted'
   }
 
   function buildPanel() {
+    const shell = document.createElement('div')
+    shell.className = 'vos-compute-shell'
+    const header = document.createElement('div')
+    header.className = 'vos-compute-header'
+    const title = document.createElement('h2')
+    title.textContent = t('title')
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.setAttribute('aria-label', t('close'))
+    const closeIcon = document.createElement('i')
+    closeIcon.className = 'vos-icon icon-[lucide--x]'
+    closeIcon.setAttribute('aria-hidden', 'true')
+    close.append(closeIcon)
+    close.onclick = () => {
+      const tabs = sidebarTabStore()
+      if (tabs) tabs.activeSidebarTabId = null
+    }
+    header.append(title, close)
     const panel = document.createElement('div')
     panel.className = 'vos-compute'
 
     const status = document.createElement('p')
-    status.className = 'muted'
+    status.className = 'status'
     const error = document.createElement('p')
     error.className = 'error'
 
-    const connection = section(t('credential'))
+    const connection = section(t('credential'), 'link')
     const credentialInfo = document.createElement('p')
     credentialInfo.className = 'muted'
     const fields = document.createElement('div')
@@ -209,13 +312,8 @@
     fields.append(urlLabel, tokenLabel)
     const credentialRow = document.createElement('div')
     credentialRow.className = 'row'
-    const saveButton = document.createElement('button')
-    saveButton.type = 'button'
-    saveButton.className = 'primary'
-    saveButton.textContent = t('save')
-    const testButton = document.createElement('button')
-    testButton.type = 'button'
-    testButton.textContent = t('test')
+    const saveButton = makeButton('primary', 'check', t('save'))
+    const testButton = makeButton('', 'activity', t('test'))
     credentialRow.append(saveButton, testButton)
     const credentialError = document.createElement('p')
     credentialError.className = 'error'
@@ -223,46 +321,42 @@
     credentialOk.className = 'ok'
     connection.box.append(credentialInfo, fields, credentialRow, credentialError, credentialOk)
 
-    const workers = section(t('worker'))
-    const refresh = document.createElement('button')
-    refresh.type = 'button'
-    refresh.textContent = t('refresh')
+    const workers = section(t('worker'), 'server')
+    const refresh = makeButton('', 'refresh-cw', t('refresh'))
     workers.heading.append(refresh)
-    const nodesBody = document.createElement('tbody')
-    const nodesTable = document.createElement('table')
-    nodesTable.append(nodesBody)
-    head(nodesTable, [t('node'), t('profile'), t('image'), ''])
-    workers.box.append(nodesTable)
+    const nodesList = document.createElement('div')
+    nodesList.className = 'vos-list'
+    workers.box.append(nodesList)
 
-    const deployments = section(t('deployments'))
-    const deploymentsBody = document.createElement('tbody')
-    const deploymentsTable = document.createElement('table')
-    deploymentsTable.append(deploymentsBody)
-    head(deploymentsTable, [t('node'), t('state'), t('endpoint'), ''])
-    deployments.box.append(deploymentsTable)
+    const deployments = section(t('deployments'), 'activity')
+    const deploymentsList = document.createElement('div')
+    deploymentsList.className = 'vos-list'
+    deployments.box.append(deploymentsList)
 
     panel.append(status, error, connection.box, workers.box, deployments.box)
 
     const footer = document.createElement('div')
     footer.className = 'footer'
-    const distributed = document.createElement('button')
-    distributed.type = 'button'
-    distributed.textContent = t('openDistributed')
-    distributed.onclick = () => {
+    const distributed = makeButton('', 'external-link', t('openDistributed'), () => {
       const tabs = sidebarTabStore()
       if (!tabs?.sidebarTabs?.some((tab) => tab.id === 'distributed')) {
         error.textContent = t('missingDistributed')
         return
       }
       error.textContent = ''
-      dialog.close()
       // Set the active tab rather than toggling it, which would close an open one.
       tabs.activeSidebarTabId = 'distributed'
-    }
+    })
     footer.append(distributed)
     panel.append(footer)
+    shell.append(header, panel)
 
     const run = (action) => action().then(load).catch((exc) => { error.textContent = exc.message })
+
+    function setStatus(text, tone = '') {
+      status.textContent = text
+      status.className = tone ? `status vos-status-${tone}` : 'status'
+    }
 
     function showCredential(state) {
       const when = state.saved_at ? new Date(state.saved_at * 1000).toLocaleString() : ''
@@ -275,26 +369,40 @@
     }
 
     function drawNodes(nodes) {
-      nodesBody.replaceChildren()
-      workers.label.nodeValue = `${t('worker')} (${nodes.length})`
+      nodesList.replaceChildren()
+      workers.label.textContent = `${t('worker')} (${nodes.length})`
       if (!nodes.length) {
-        emptyRow(nodesBody, t('emptyNodes'), 4)
+        nodesList.append(emptyState(t('emptyNodes')))
         return
       }
       for (const node of nodes) {
-        const line = row(nodesBody)
-        cell(line, node.name)
-        cell(line, node.profile)
-        cell(line, node.image)
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.className = 'primary'
-        button.textContent = t('deploy')
-        button.onclick = () => run(() => call('POST', 'compute/deployments',
-          { kind: node.kind, node_id: node.id }))
-        const actions = cell(line, '')
-        actions.className = 'actions'
-        actions.append(button)
+        const item = document.createElement('div')
+        item.className = 'vos-item'
+        const main = document.createElement('div')
+        main.className = 'vos-item-main'
+        const line = document.createElement('div')
+        line.className = 'vos-item-line'
+        const name = document.createElement('span')
+        name.className = 'vos-item-title'
+        name.textContent = node.name
+        name.title = node.name
+        line.append(name)
+        if (node.profile) {
+          const profile = document.createElement('span')
+          profile.className = 'vos-badge'
+          profile.textContent = node.profile
+          profile.title = `${t('profile')}: ${node.profile}`
+          line.append(profile)
+        }
+        const image = document.createElement('div')
+        image.className = 'vos-item-detail vos-mono'
+        image.textContent = node.image
+        image.title = node.image
+        main.append(line, image)
+        const deploy = makeButton('primary', 'play', t('deploy'), () => run(() => call(
+          'POST', 'compute/deployments', { kind: node.kind, node_id: node.id })))
+        item.append(main, deploy)
+        nodesList.append(item)
       }
     }
 
@@ -306,57 +414,76 @@
         || ['pending', 'stopping', 'deleting'].includes(item.state))
       if (!changing) return
       follow = setTimeout(() => {
-        if (!dialog?.open) return
+        if (!shell.isConnected) return
         loadRows().catch((exc) => { error.textContent = exc.message })
       }, 5000)
     }
 
     function drawDeployments(items) {
-      deploymentsBody.replaceChildren()
-      deployments.label.nodeValue = `${t('deployments')} (${items.length})`
+      deploymentsList.replaceChildren()
+      deployments.label.textContent = `${t('deployments')} (${items.length})`
       followChanges(items)
       if (!items.length) {
-        emptyRow(deploymentsBody, t('emptyDeployments'), 4)
+        deploymentsList.append(emptyState(t('emptyDeployments')))
         return
       }
       for (const item of items) {
-        const line = row(deploymentsBody)
-        cell(line, item.target_name)
-        cell(line, item.weight_reconfiguring ? t('weightsSwitch') : item.last_error ? item.state + ' · ' + item.last_error : item.state)
-        cell(line, item.endpoint || '')
-        const actions = cell(line, '')
-        actions.className = 'actions'
-        const change = (action, label) => {
-          const button = document.createElement('button')
-          button.type = 'button'
-          button.textContent = label
-          button.onclick = () => run(() => call(
-            'POST', 'compute/deployments/' + item.id + '/' + action))
-          actions.append(button)
+        const card = document.createElement('div')
+        card.className = 'vos-item vos-deployment'
+        const line = document.createElement('div')
+        line.className = 'vos-item-line'
+        const name = document.createElement('span')
+        name.className = 'vos-item-title'
+        name.textContent = item.target_name
+        name.title = item.target_name
+        const state = document.createElement('span')
+        state.className = `vos-badge vos-state vos-tone-${stateTone(item.state)}`
+        state.textContent = item.weight_reconfiguring ? t('weightsSwitch') : item.state
+        state.title = state.textContent
+        line.append(name, state)
+        card.append(line)
+        if (item.last_error) {
+          const detail = document.createElement('div')
+          detail.className = 'vos-item-detail'
+          detail.textContent = item.last_error
+          detail.title = item.last_error
+          card.append(detail)
         }
-        if (item.state === 'running' || item.state === 'pending') change('stop', t('stop'))
-        if (item.state === 'stopped' || item.state === 'failed') change('start', t('start'))
+        if (item.endpoint) {
+          const endpoint = document.createElement('div')
+          endpoint.className = 'vos-item-detail vos-mono'
+          endpoint.textContent = item.endpoint
+          endpoint.title = item.endpoint
+          card.append(endpoint)
+        }
         if (item.state === 'running' && !item.weight_reconfiguring) {
-          const info = document.createElement('span')
+          const info = document.createElement('div')
+          info.className = 'vos-item-detail'
           info.textContent = t('weightsAutomatic')
-          actions.append(info)
+          card.append(info)
           for (const job of item.downloads || []) {
-            const progress = document.createElement('span')
+            const progress = document.createElement('div')
+            progress.className = 'vos-item-detail vos-mono'
             progress.textContent = [job.model_id, job.phase,
               job.bytes_total > 0 ? Math.floor(100 * (job.bytes_received || 0) / job.bytes_total) + '%' : '',
               job.error_code || ''].filter(Boolean).join(' · ')
-            actions.append(progress)
+            card.append(progress)
           }
         }
-        const remove = document.createElement('button')
-        remove.type = 'button'
-        remove.className = 'danger'
-        remove.textContent = t('remove')
-        remove.onclick = () => {
+        const actions = document.createElement('div')
+        actions.className = 'vos-item-actions'
+        const change = (action, icon, label, className = '') => {
+          actions.append(makeButton(className, icon, label, () => run(() => call(
+            'POST', 'compute/deployments/' + item.id + '/' + action))))
+        }
+        if (item.state === 'running' || item.state === 'pending') change('stop', 'square', t('stop'), 'danger')
+        if (item.state === 'stopped' || item.state === 'failed') change('start', 'play', t('start'), 'primary')
+        actions.append(makeButton('danger', 'trash-2', t('remove'), () => {
           if (!window.confirm(t('confirmRemove'))) return
           run(() => call('DELETE', 'compute/deployments/' + item.id))
-        }
-        actions.append(remove)
+        }))
+        card.append(actions)
+        deploymentsList.append(card)
       }
     }
 
@@ -370,27 +497,27 @@
       error.textContent = ''
       credentialError.textContent = ''
       credentialOk.textContent = ''
-      status.textContent = t('loading')
+      setStatus(t('loading'), 'loading')
       let state
       try {
         state = await call('GET', 'compute/credential')
       } catch (exc) {
-        status.textContent = ''
+        setStatus('')
         credentialInfo.textContent = exc.message
         return
       }
       showCredential(state)
       if (!state.configured) {
-        nodesBody.replaceChildren()
-        deploymentsBody.replaceChildren()
-        status.textContent = t('missing')
+        nodesList.replaceChildren()
+        deploymentsList.replaceChildren()
+        setStatus(t('missing'), 'warn')
         return
       }
       try {
         await loadRows()
-        status.textContent = t('ready')
+        setStatus(t('ready'), 'ok')
       } catch (exc) {
-        status.textContent = ''
+        setStatus('')
         error.textContent = exc.message
       }
     }
@@ -410,9 +537,9 @@
       }
       try {
         await loadRows()
-        status.textContent = t('ready')
+        setStatus(t('ready'), 'ok')
       } catch (ignored) {
-        status.textContent = ''
+        setStatus('')
       }
     }
 
@@ -430,18 +557,17 @@
       }
       try {
         await loadRows()
-        status.textContent = t('ready')
+        setStatus(t('ready'), 'ok')
       } catch (ignored) {
-        status.textContent = ''
+        setStatus('')
       }
     }
 
     refresh.onclick = load
-    return { element: panel, load }
+    return { element: shell, load }
   }
 
-  let dialog
-  let loadPanel
+  let panel
 
   // The sidebar tab store, reached through extensionManager. Its registerSidebarTab takes the tab
   // options; extensionManager.registerSidebarTab forwards only the tab and drops them.
@@ -450,35 +576,10 @@
     return typeof exposed?.toggleSidebarTab === 'function' ? exposed : exposed?.value
   }
 
-  function openDialog() {
-    if (!dialog) {
-      dialog = document.createElement('dialog')
-      dialog.className = 'vos-dialog'
-      dialog.setAttribute('aria-label', t('title'))
-      const header = document.createElement('header')
-      const title = document.createElement('h2')
-      title.textContent = t('title')
-      const close = document.createElement('button')
-      close.type = 'button'
-      close.textContent = '✕'
-      close.setAttribute('aria-label', t('close'))
-      close.onclick = () => dialog.close()
-      header.append(title, close)
-      const panel = buildPanel()
-      loadPanel = panel.load
-      dialog.append(header, panel.element)
-      dialog.addEventListener('click', (event) => {
-        if (event.target === dialog) dialog.close()
-      })
-      document.body.append(dialog)
-    }
-    loadPanel()
-    if (!dialog.open) dialog.showModal()
-  }
-
   function draw(root) {
-    root.replaceChildren()
-    openDialog()
+    if (!panel) panel = buildPanel()
+    root.replaceChildren(panel.element)
+    panel.load()
   }
 
   async function start() {
@@ -491,7 +592,6 @@
           title: t('title'),
           tooltip: t('title'),
           type: 'custom',
-          onToggle: () => { openDialog(); return true },
           render: draw
         }
         const tabs = sidebarTabStore()
