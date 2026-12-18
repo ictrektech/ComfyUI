@@ -104,8 +104,8 @@
       .vos-remote-dialog p { margin: 8px 0 0; opacity: .75; }
       .vos-remote-popover { position: fixed; z-index: 1600; display: none; box-sizing: border-box;
         color: var(--fg-color, #e5e5e5); background: var(--comfy-menu-bg, #22242b);
-        border: 1px solid var(--border-color, #484e5b); border-radius: 10px;
-        box-shadow: 0 4px 16px #0008; font-size: 13px; }
+        border: 1px solid var(--border-color, #484e5b); border-radius: 12px;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, .45); font-size: 13px; }
       .vos-remote-popover.visible { display: flex; }
       .vos-remote-toolbar { align-items: center; gap: 10px; padding: 8px 12px; white-space: nowrap; }
       .vos-remote-toolbar label { display: flex; align-items: center; gap: 6px; }
@@ -117,18 +117,29 @@
       .vos-remote-toolbar .vos-remote-hint { opacity: .7; max-width: min(480px, 46vw);
         overflow: hidden; text-overflow: ellipsis; }
       .vos-remote-toolbar button[hidden] { display: none; }
-      .vos-remote-recommend-panel { flex-direction: column; gap: 8px; padding: 10px;
+      .vos-remote-recommend-panel { flex-direction: column; gap: 10px; padding: 12px;
         width: min(360px, calc(100vw - 16px)); max-height: 55vh; overflow: auto; }
-      .vos-remote-recommend-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .vos-remote-recommend-header { display: flex; justify-content: space-between; align-items: center; gap: 10px;
+        padding-bottom: 8px; border-bottom: 1px solid var(--border-color, #484e5b); }
+      .vos-remote-recommend-heading { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .vos-remote-recommend-heading-icon { color: #f6d365; font-size: 14px; }
       .vos-remote-recommend-header strong { font-size: 13px; font-weight: 600; color: #f6d365; }
-      .vos-remote-recommend-header button { padding: 2px 6px; border-radius: 5px; cursor: pointer;
-        color: inherit; background: transparent; border: 1px solid var(--border-color, #484e5b); font-size: 11px; }
+      .vos-remote-recommend-count { padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600;
+        line-height: 16px; color: #f6d365; background: rgba(214, 158, 46, .16);
+        border: 1px solid rgba(214, 158, 46, .35); }
+      .vos-remote-recommend-toggle-button { display: inline-flex; align-items: center; gap: 5px;
+        padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 11px; line-height: 16px;
+        color: inherit; background: var(--comfy-input-bg, #2c2f38);
+        border: 1px solid var(--border-color, #484e5b); transition: border-color .15s, background .15s, color .15s; }
+      .vos-remote-recommend-toggle-button:hover { border-color: #d69e2e; background: rgba(214, 158, 46, .12); color: #f6d365; }
+      .vos-remote-recommend-toggle-button:focus-visible { outline: 2px solid #f6d365; outline-offset: 1px; }
       .vos-remote-recommend-empty { margin: 0; opacity: .7; font-size: 12px; }
-      .vos-remote-recommend-card { display: flex; flex-direction: column; gap: 2px; text-align: left;
-        padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--fg-color, #e5e5e5);
-        background: var(--comfy-menu-bg, #22242b); border: 1px solid var(--border-color, #484e5b);
-        box-shadow: 0 4px 16px #0005; font-size: 12px; }
-      .vos-remote-recommend-card:hover { border-color: #d69e2e; }
+      .vos-remote-recommend-card { display: flex; flex-direction: column; gap: 3px; text-align: left;
+        padding: 9px 11px; border-radius: 8px; cursor: pointer; color: var(--fg-color, #e5e5e5);
+        background: var(--comfy-menu-secondary-bg, var(--comfy-menu-bg, #22242b));
+        border: 1px solid var(--border-color, #484e5b); transition: border-color .15s, background .15s; }
+      .vos-remote-recommend-card:hover { border-color: #d69e2e; background: rgba(214, 158, 46, .07); }
+      .vos-remote-recommend-card:focus-visible { outline: 2px solid #f6d365; outline-offset: 1px; }
       .vos-remote-recommend-card strong { font-size: 12px; font-weight: 600; color: #f6d365; }
       .vos-remote-recommend-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .vos-remote-recommend-card small { opacity: .7; }
@@ -1086,11 +1097,26 @@
   function buildRecommendHeader() {
     const header = document.createElement('div')
     header.className = 'vos-remote-recommend-header'
+    const heading = document.createElement('div')
+    heading.className = 'vos-remote-recommend-heading'
+    const icon = document.createElement('i')
+    icon.className = 'icon-[lucide--sparkles] vos-remote-recommend-heading-icon'
     const title = document.createElement('strong')
-    title.textContent = `${t('recommendTitle')} (${recommendations.length})`
+    title.textContent = t('recommendTitle')
+    const count = document.createElement('span')
+    count.className = 'vos-remote-recommend-count'
+    count.textContent = String(recommendations.length)
+    heading.append(icon, title, count)
     const toggle = document.createElement('button')
     toggle.type = 'button'
-    toggle.textContent = recommendVisible ? t('recommendHide') : t('recommendShow')
+    toggle.className = 'vos-remote-recommend-toggle-button'
+    const toggleIcon = document.createElement('i')
+    toggleIcon.className = recommendVisible ? 'icon-[lucide--eye-off]' : 'icon-[lucide--eye]'
+    const toggleLabel = document.createElement('span')
+    toggleLabel.textContent = recommendVisible ? t('recommendHide') : t('recommendShow')
+    toggle.title = toggleLabel.textContent
+    toggle.setAttribute('aria-label', toggleLabel.textContent)
+    toggle.append(toggleIcon, toggleLabel)
     toggle.addEventListener('click', (event) => {
       event.preventDefault()
       event.stopPropagation()
@@ -1100,7 +1126,7 @@
       app()?.canvas?.setDirty?.(true, true)
       updateOverlay()
     })
-    header.append(title, toggle)
+    header.append(heading, toggle)
     return header
   }
 
