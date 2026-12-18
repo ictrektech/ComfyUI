@@ -83,6 +83,35 @@ const api = {
   events: {},
   addEventListener(type, listener) { this.events[type] = listener }
 }
+let groupSeq = 0
+class MockGroup {
+  constructor() {
+    this.id = ++groupSeq
+    this.title = 'Group'
+    this.color = '#335'
+    this.flags = {}
+    this.graph = null
+    this.resized = []
+  }
+  resizeTo(items, padding = 10) {
+    const nodes = [...items].filter((item) => item && typeof item.getBounding === 'function')
+    this.resized = nodes.map((item) => String(item.id))
+    if (!nodes.length) return
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const item of nodes) {
+      const [x, y, w, h] = item.getBounding()
+      minX = Math.min(minX, x)
+      minY = Math.min(minY, y)
+      maxX = Math.max(maxX, x + w)
+      maxY = Math.max(maxY, y + h)
+    }
+    this._bounds = [minX - padding, minY - padding, maxX - minX + padding * 2, maxY - minY + padding * 2]
+  }
+  recomputeInsideNodes() {}
+  getBounding() { return this._bounds || [0, 0, 0, 0] }
+}
+window.LGraphGroup = MockGroup
+
 const node = (id, type, inputs, outputs, bounds = [0, 0, 120, 60]) => ({
   id, type, title: type, inputs, outputs, pos: [bounds[0], bounds[1]], size: [bounds[2], bounds[3]],
   getBounding: () => bounds, constructor: { nodeData: {} }
@@ -110,6 +139,15 @@ const prompt = {
 const graph = {
   extra: {},
   _nodes: Object.values(nodes),
+  _groups: [],
+  add(group) {
+    group.graph = this
+    this._groups.push(group)
+  },
+  remove(group) {
+    this._groups = this._groups.filter((entry) => entry !== group)
+    group.graph = null
+  },
   links: {
     1: { origin_id: 1, origin_slot: 0, target_id: 2, target_slot: 0 },
     2: { origin_id: 3, origin_slot: 2, target_id: 2, target_slot: 1 },
@@ -122,11 +160,13 @@ const graph = {
   change() {}
 }
 const canvas = {
+  graph,
   selectedItems: new Set(),
   canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }) },
   ds: { scale: 1, offset: [0, 0] },
   onSelectionChange: null,
   onRender: null,
+  onDrawBackground: null,
   selectItems(items) { this.selectedItems = new Set(items); this.onSelectionChange?.({}) },
   setDirty() {}
 }
@@ -152,17 +192,36 @@ function menuOption(placementIndex = 0) {
   assert.equal(items.length, 1)
   return items[0].submenu.options[placementIndex]
 }
+const drawOps = []
+const ctx = {
+  save() {}, restore() {}, beginPath() {}, closePath() {},
+  roundRect(x, y, width, height, radius) { drawOps.push(['roundRect', x, y, width, height, radius]) },
+  rect(...args) { drawOps.push(['rect', ...args]) },
+  fill() { drawOps.push(['fill']) },
+  stroke() { drawOps.push(['stroke']) },
+  setLineDash() {},
+  measureText(text) { return { width: text.length * 6 } },
+  fillText(text) { drawOps.push(['fillText', text]) }
+}
+function drawNow() {
+  drawOps.length = 0
+  canvas.onDrawBackground?.(ctx, [0, 0, 1000, 800])
+  return drawOps
+}
 
 async function main() {
   await delay(120)
   assert.ok(extension, 'extension registered')
   const recommendBar = bodyChildren.find((element) => element.className === 'vos-remote-recommend-bar')
   const recommendPanel = bodyChildren.find((element) => element.className === 'vos-remote-recommend-panel')
-  const layer = bodyChildren.find((element) => element.className === 'vos-remote-layer')
   assert.ok(recommendBar.classList.contains('visible'), 'recommend bar visible')
   assert.ok(recommendPanel.classList.contains('visible'), 'recommend panel visible')
   assert.equal(recommendPanel.children.length, 2, 'two recommended regions')
-  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 2)
+  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-layer'), false, 'no DOM overlay layer')
+  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-recommend'), false, 'no DOM recommendation frame')
+  let ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 4, 'two canvas frames with labels')
+  assert.equal(ops.filter((op) => op[0] === 'fillText' && op[1].includes('Recommended regions')).length, 2)
 
   recommendPanel.children[0].click()
   await delay(30)
@@ -206,27 +265,52 @@ async function main() {
   assert.deepEqual(graph.extra.vosRemoteRegions[0].nodes, ['2', '3'])
 
   await delay(30)
+  assert.equal(graph._groups.length, 1, 'native group created for region')
+  const groupA = graph._groups[0]
+  assert.equal(groupA.flags.vosRemoteRegionId, graph.extra.vosRemoteRegions[0].id)
+  assert.ok(groupA.title.includes('gpu :8188'))
+  assert.deepEqual(groupA.resized.slice().sort(), ['2', '3'])
+  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-layer'), false)
+  assert.equal(bodyChildren.some((element) => element.className === 'vos-remote-region'), false)
   assert.equal(recommendPanel.children.length, 1, 'bound region is no longer recommended')
-  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 1)
+  ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 2, 'one canvas recommendation frame')
   const recommendToggle = recommendBar.children[0]
   recommendToggle.click()
   assert.equal(recommendPanel.classList.contains('visible'), false)
   assert.equal(recommendPanel.children.length, 0)
-  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 0)
+  ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0, 'hidden recommendations are not drawn')
   recommendToggle.click()
   assert.equal(recommendPanel.classList.contains('visible'), true)
   assert.equal(recommendPanel.children.length, 1)
-  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 1)
+  ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 2)
   assert.ok(toolbar && toolbar.classList.contains('visible'))
   assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
   toolbar.vosSelect.value = 'b'.repeat(32)
   toolbar.vosSelect.events.change()
   assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'b'.repeat(32))
   assert.equal(graph.extra.vosRemoteRegions[0].label, 'gpu2 :8189')
+  assert.ok(groupA.title.includes('gpu2 :8189'))
   toolbar.vosSelect.value = 'a'.repeat(32)
   toolbar.vosSelect.events.change()
   assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'a'.repeat(32))
   assert.equal(graph.extra.vosRemoteRegions[0].label, 'gpu :8188')
+  assert.ok(groupA.title.includes('gpu :8188'))
+
+  canvas.selectedItems = new Set([groupA])
+  canvas.onSelectionChange?.({})
+  await delay(30)
+  assert.ok(toolbar.classList.contains('visible'), 'selecting native group shows remote toolbar')
+  assert.equal(toolbar.vosSelect.value, 'a'.repeat(32))
+  toolbar.vosSelect.value = 'b'.repeat(32)
+  toolbar.vosSelect.events.change()
+  assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'b'.repeat(32))
+  assert.ok(groupA.title.includes('gpu2 :8189'))
+  toolbar.vosSelect.value = 'a'.repeat(32)
+  toolbar.vosSelect.events.change()
+  assert.ok(groupA.title.includes('gpu :8188'))
 
   select(6, 7)
   await menuOption(1).callback()
@@ -240,10 +324,12 @@ async function main() {
   assert.deepEqual(lastRewritten['8'].inputs.images, [proxyB, 0])
   assert.equal(graph.extra.vosRemoteRegions.length, 2)
   assert.equal(preflightBodies.at(-1).typed, true)
+  assert.equal(graph._groups.length, 2, 'second native group created')
   await delay(30)
   assert.equal(recommendBar.classList.contains('visible'), false, 'recommend bar hides with no candidates')
   assert.equal(recommendPanel.children.length, 0)
-  assert.equal(layer.children.filter((element) => element.className === 'vos-remote-recommend').length, 0)
+  ops = drawNow()
+  assert.equal(ops.filter((op) => op[0] === 'roundRect').length, 0)
 
   lastRewritten = null
   missing = true
@@ -251,6 +337,14 @@ async function main() {
   await menuOption(1).callback()
   assert.equal(lastRewritten, null, 'no prompt queued when preflight fails')
   assert.ok(bodyChildren.some((el) => el.className === 'vos-remote-dialog'), 'missing dialog shown')
+
+  const groupB = graph._groups.find((group) => group !== groupA)
+  graph.remove(groupB)
+  canvas.onRender?.({})
+  await delay(30)
+  assert.equal(graph.extra.vosRemoteRegions.length, 1, 'deleting native group removes region binding')
+  assert.equal(graph._groups.length, 1)
+  assert.equal(graph._groups[0], groupA)
 }
 
 main().then(() => process.exit(0)).catch((error) => {

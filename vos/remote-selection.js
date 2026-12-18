@@ -60,7 +60,6 @@
   let regionSeq = 0
   let toolbarKey = ''
   let toolbar = null
-  let regionLayer = null
   let overlayFrame = 0
   let recommendations = []
   let recommendVisible = true
@@ -69,9 +68,11 @@
   let recommendBar = null
   let recommendPanel = null
   let recommendToggle = null
+  let recommendHoverKey = ''
   let graphHooked = false
-  const regionElements = new Map()
-  const recommendElements = new Map()
+  let nativeSyncRunning = false
+  const nativeRegionGroups = new Map()
+  const nativeGroupFits = new Map()
 
   function style() {
     if (document.getElementById('vos-remote-style')) return
@@ -107,7 +108,6 @@
       .vos-remote-toolbar .vos-remote-hint { opacity: .7; max-width: min(480px, 46vw);
         overflow: hidden; text-overflow: ellipsis; }
       .vos-remote-toolbar button[hidden] { display: none; }
-      .vos-remote-layer { position: fixed; inset: 0; pointer-events: none; z-index: 1400; }
       .vos-remote-recommend-bar { position: fixed; top: 12px; right: 12px; z-index: 1500; display: none;
         align-items: center; gap: 8px; }
       .vos-remote-recommend-bar.visible { display: flex; }
@@ -126,19 +126,6 @@
       .vos-remote-recommend-card strong { font-size: 12px; font-weight: 600; color: #f6d365; }
       .vos-remote-recommend-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .vos-remote-recommend-card small { opacity: .7; }
-      .vos-remote-recommend { position: fixed; box-sizing: border-box; border: 2px dashed #d69e2e;
-        border-radius: 10px; pointer-events: none; background: rgba(214, 158, 46, .04); }
-      .vos-remote-recommend.active { border-color: #f6d365; background: rgba(214, 158, 46, .12); }
-      .vos-remote-recommend-badge { position: absolute; left: -2px; top: 0; transform: translateY(-100%);
-        pointer-events: auto; max-width: 100%; padding: 2px 8px; border: 0; border-radius: 6px 6px 0 0;
-        color: #fff; background: #8a6a12; font-size: 11px; line-height: 18px; cursor: pointer;
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .vos-remote-region { position: fixed; box-sizing: border-box; border: 2px solid;
-        border-radius: 8px; pointer-events: none; }
-      .vos-remote-region-badge { position: absolute; left: -2px; top: 0; transform: translateY(-100%);
-        pointer-events: auto; max-width: 100%; padding: 2px 8px; border: 0; border-radius: 6px 6px 0 0;
-        color: #fff; font-size: 11px; line-height: 18px; cursor: pointer; overflow: hidden;
-        text-overflow: ellipsis; white-space: nowrap; }
     `
     document.head.append(element)
   }
@@ -461,6 +448,9 @@
       picked.push(candidate)
     }
     recommendations = picked
+    if (recommendHoverKey && !picked.some((candidate) => candidate.key === recommendHoverKey)) {
+      recommendHoverKey = ''
+    }
     recommendPanelKey = ''
   }
 
@@ -505,9 +495,152 @@
     return result
   }
 
+  function graphGroups(currentGraph) {
+    if (Array.isArray(currentGraph?._groups)) return currentGraph._groups
+    if (Array.isArray(currentGraph?.groups)) return currentGraph.groups
+    const groups = currentGraph?.groups
+    return groups && typeof groups[Symbol.iterator] === 'function' ? [...groups] : []
+  }
+
+  function graphAddGroup(currentGraph, group) {
+    if (typeof currentGraph.add === 'function') {
+      currentGraph.add(group)
+      return
+    }
+    currentGraph._groups = currentGraph._groups || []
+    currentGraph._groups.push(group)
+    group.graph = currentGraph
+  }
+
+  function graphRemoveGroup(currentGraph, group) {
+    if (typeof currentGraph.remove === 'function') currentGraph.remove(group)
+    else if (Array.isArray(currentGraph._groups)) {
+      currentGraph._groups = currentGraph._groups.filter((entry) => entry !== group)
+    }
+  }
+
+  function regionFitKey(region) {
+    return region.nodes.slice().sort().join(',')
+  }
+
+  function regionGroupTitle(region) {
+    const placement = placements.find((entry) => entry.deployment_id === region.deployment_id)
+    const label = placement?.label || region.label || t('toolbarUnbound')
+    return `${t('toolbarRegion')} · ${label}`
+  }
+
+  function selectedRemoteRegion(canvas) {
+    const items = canvas?.selectedItems ? [...canvas.selectedItems] : []
+    for (const item of items) {
+      const id = item?.flags?.vosRemoteRegionId
+      if (typeof id !== 'string') continue
+      const region = regions.find((entry) => entry.id === id)
+      if (region) return region
+    }
+    return null
+  }
+
+  function selectionContext(canvas) {
+    const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
+    if (ids.length) return { ids, groupRegion: null }
+    const region = selectedRemoteRegion(canvas)
+    return region ? { ids: [...region.nodes], groupRegion: region } : { ids: [], groupRegion: null }
+  }
+
+  function syncNativeGroups() {
+    const currentGraph = graph()
+    const Group = window.LGraphGroup
+    if (!currentGraph || !Group || nativeSyncRunning) return
+    nativeSyncRunning = true
+    try {
+      const groups = graphGroups(currentGraph)
+      const groupSet = new Set(groups)
+      const byId = new Map()
+      for (const group of groups) {
+        const id = group?.flags?.vosRemoteRegionId
+        if (typeof id === 'string' && id) byId.set(id, group)
+      }
+      let regionsChanged = false
+      for (const [id, group] of [...nativeRegionGroups]) {
+        if (!regions.some((region) => region.id === id)) continue
+        if (groupSet.has(group) || byId.has(id)) continue
+        regions = regions.filter((region) => region.id !== id)
+        regionsChanged = true
+      }
+      let changed = false
+      for (const [id, group] of [...nativeRegionGroups]) {
+        if (regions.some((region) => region.id === id)) continue
+        if (groupSet.has(group)) {
+          graphRemoveGroup(currentGraph, group)
+          changed = true
+        }
+        nativeRegionGroups.delete(id)
+        nativeGroupFits.delete(id)
+      }
+      for (const region of regions) {
+        const nodes = region.nodes.map(graphNode).filter(Boolean)
+        if (!nodes.length) continue
+        let group = byId.get(region.id) || null
+        if (group && !groupSet.has(group)) group = null
+        if (!group) {
+          const tracked = nativeRegionGroups.get(region.id)
+          if (tracked && groupSet.has(tracked)) group = tracked
+        }
+        if (!group) {
+          group = new Group()
+          if (!group.flags) group.flags = {}
+          group.flags.vosRemoteRegionId = region.id
+          group.title = regionGroupTitle(region)
+          if (region.color) group.color = region.color
+          if (typeof group.resizeTo === 'function') group.resizeTo(nodes, 20)
+          graphAddGroup(currentGraph, group)
+          if (typeof group.recomputeInsideNodes === 'function') group.recomputeInsideNodes()
+          nativeRegionGroups.set(region.id, group)
+          nativeGroupFits.set(region.id, regionFitKey(region))
+          changed = true
+          continue
+        }
+        if (!group.flags) group.flags = { vosRemoteRegionId: region.id }
+        else if (group.flags.vosRemoteRegionId !== region.id) {
+          group.flags.vosRemoteRegionId = region.id
+          changed = true
+        }
+        const title = regionGroupTitle(region)
+        if (group.title !== title) {
+          group.title = title
+          changed = true
+        }
+        const fitKey = regionFitKey(region)
+        const previousFit = nativeGroupFits.get(region.id)
+        if (previousFit === undefined) {
+          nativeGroupFits.set(region.id, fitKey)
+        } else if (previousFit !== fitKey) {
+          if (typeof group.resizeTo === 'function') group.resizeTo(nodes, 20)
+          if (typeof group.recomputeInsideNodes === 'function') group.recomputeInsideNodes()
+          nativeGroupFits.set(region.id, fitKey)
+          changed = true
+        }
+        nativeRegionGroups.set(region.id, group)
+      }
+      if (changed) {
+        app()?.canvas?.setDirty?.(true, true)
+        currentGraph.change?.()
+        const tracker = app()?.extensionManager?.workflow?.activeWorkflow?.changeTracker
+        tracker?.captureCanvasState?.()
+      }
+      if (regionsChanged) persistRegions()
+    } finally {
+      nativeSyncRunning = false
+    }
+  }
+
   function loadRegions(force = false) {
     const currentGraph = graph()
     if (!currentGraph || (!force && currentGraph === loadedGraph)) return
+    if (currentGraph !== loadedGraph) {
+      nativeRegionGroups.clear()
+      nativeGroupFits.clear()
+    }
     loadedGraph = currentGraph
     regions = normalizeRegions(currentGraph.extra?.vosRemoteRegions)
     toolbarKey = ''
@@ -585,12 +718,6 @@
     scheduleOverlay()
   }
 
-  function selectRegion(regionId) {
-    const region = regions.find((entry) => entry.id === regionId)
-    if (!region) return
-    selectNodeIds(region.nodes)
-  }
-
   function ensureToolbar() {
     if (toolbar) return toolbar
     toolbar = document.createElement('div')
@@ -622,8 +749,11 @@
     }
     select.addEventListener('change', () => {
       const canvas = app()?.canvas
-      const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
-      const info = findRegionForSelection(ids)
+      const context = selectionContext(canvas)
+      const ids = context.ids
+      if (!ids.length) return
+      const info = context.groupRegion
+        ? { state: 'region', region: context.groupRegion } : findRegionForSelection(ids)
       if (info.state === 'mixed' || info.state === 'none') return
       if (info.state === 'new' && !analyzeGroup(ids).valid) return
       const placement = placements.find((entry) => entry.deployment_id === select.value) || null
@@ -654,8 +784,10 @@
     })
     clear.addEventListener('click', () => {
       const canvas = app()?.canvas
-      const ids = executableNodes(selectedNodes(canvas)).map((node) => node.id)
-      const info = findRegionForSelection(ids)
+      const context = selectionContext(canvas)
+      const info = context.groupRegion
+        ? { state: 'region', region: context.groupRegion }
+        : findRegionForSelection(context.ids)
       if (info.state !== 'region') return
       removeRegion(info.region.id)
       persistRegions()
@@ -668,15 +800,16 @@
 
   function renderToolbar() {
     const canvas = app()?.canvas
-    const nodes = executableNodes(selectedNodes(canvas))
-    if (!nodes.length) {
+    const context = selectionContext(canvas)
+    const ids = context.ids
+    if (!ids.length) {
       if (toolbar) toolbar.classList.remove('visible')
       toolbarKey = ''
       return
     }
     ensureToolbar()
-    const ids = nodes.map((node) => node.id)
-    const info = findRegionForSelection(ids)
+    const info = context.groupRegion
+      ? { state: 'region', region: context.groupRegion } : findRegionForSelection(ids)
     let analysis = null
     let completion = null
     if (info.state === 'new') {
@@ -692,7 +825,7 @@
     if (key === toolbarKey) return
     toolbarKey = key
     toolbar.classList.add('visible')
-    toolbar.vosCount.textContent = zh ? `已选 ${nodes.length} 个节点` : `${nodes.length} nodes selected`
+    toolbar.vosCount.textContent = zh ? `已选 ${ids.length} 个节点` : `${ids.length} nodes selected`
     const options = []
     const none = document.createElement('option')
     none.value = ''
@@ -745,15 +878,6 @@
     }
   }
 
-  function ensureRegionLayer() {
-    if (!regionLayer) {
-      regionLayer = document.createElement('div')
-      regionLayer.className = 'vos-remote-layer'
-      document.body.append(regionLayer)
-    }
-    return regionLayer
-  }
-
   function nodesBounds(nodes) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
     for (const node of nodes) {
@@ -768,61 +892,48 @@
     return { minX, minY, maxX, maxY }
   }
 
-  function renderRegionBoxes() {
+  function drawRecommendations(ctx) {
+    if (!recommendVisible || !recommendations.length || !ctx) return
     const canvas = app()?.canvas
-    const currentGraph = graph()
-    if (!canvas?.canvas || !currentGraph) return
-    const rect = canvas.canvas.getBoundingClientRect()
-    const scale = canvas.ds?.scale || 1
-    const offset = canvas.ds?.offset || [0, 0]
-    const layer = ensureRegionLayer()
-    const seen = new Set()
-    for (const region of regions) {
-      const nodes = region.nodes.map(graphNode).filter(Boolean)
-      if (!nodes.length) continue
+    if (canvas?.graph && canvas.graph !== graph()) return
+    const scale = canvas?.ds?.scale || 1
+    const lineWidth = 2 / scale
+    for (const candidate of recommendations) {
+      const nodes = candidate.ids.map(graphNode).filter(Boolean)
       const bounds = nodesBounds(nodes)
       if (!bounds) continue
-      const pad = 20
-      const left = rect.left + (bounds.minX - pad + offset[0]) * scale
-      const top = rect.top + (bounds.minY - pad + offset[1]) * scale
-      const width = (bounds.maxX - bounds.minX + pad * 2) * scale
-      const height = (bounds.maxY - bounds.minY + pad * 2) * scale
-      let element = regionElements.get(region.id)
-      if (!element) {
-        element = document.createElement('div')
-        element.className = 'vos-remote-region'
-        const badge = document.createElement('button')
-        badge.type = 'button'
-        badge.className = 'vos-remote-region-badge'
-        badge.addEventListener('click', (event) => {
-          event.preventDefault()
-          event.stopPropagation()
-          selectRegion(region.id)
-        })
-        element.append(badge)
-        layer.append(element)
-        regionElements.set(region.id, element)
-      }
-      seen.add(region.id)
-      element.style.borderColor = region.color
-      element.style.left = `${left}px`
-      element.style.top = `${top}px`
-      element.style.width = `${width}px`
-      element.style.height = `${height}px`
-      const badge = element.firstChild
-      if (badge) {
-        const placement = placements.find((entry) => entry.deployment_id === region.deployment_id)
-        const label = placement?.label || region.label || t('toolbarUnbound')
-        badge.textContent = `${t('toolbarRegion')} · ${label}`
-        badge.title = label
-        badge.style.background = region.color
-      }
-    }
-    for (const [id, element] of regionElements) {
-      if (!seen.has(id)) {
-        element.remove()
-        regionElements.delete(id)
-      }
+      const pad = 16
+      const x = bounds.minX - pad
+      const y = bounds.minY - pad
+      const width = bounds.maxX - bounds.minX + pad * 2
+      const height = bounds.maxY - bounds.minY + pad * 2
+      const active = recommendHoverKey === candidate.key
+      ctx.save()
+      ctx.beginPath()
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, width, height, 10)
+      else ctx.rect(x, y, width, height)
+      ctx.fillStyle = active ? 'rgba(214, 158, 46, 0.12)' : 'rgba(214, 158, 46, 0.04)'
+      ctx.fill()
+      ctx.setLineDash([8 / scale, 6 / scale])
+      ctx.lineWidth = lineWidth
+      ctx.strokeStyle = active ? '#f6d365' : '#d69e2e'
+      ctx.stroke()
+      const label = `${t('recommendTitle')} · ${candidate.ids.length} ${t('recommendNodes')}`
+      ctx.font = '11px sans-serif'
+      const textWidth = ctx.measureText ? ctx.measureText(label).width : label.length * 6
+      const pillWidth = Math.min(textWidth + 16, width)
+      const pillHeight = 18
+      const pillY = y - pillHeight - 2
+      ctx.beginPath()
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(x, pillY, pillWidth, pillHeight, 6)
+      else ctx.rect(x, pillY, pillWidth, pillHeight)
+      ctx.fillStyle = active ? '#f6d365' : '#8a6a12'
+      ctx.fill()
+      ctx.fillStyle = active ? '#22242b' : '#fff'
+      ctx.textBaseline = 'middle'
+      ctx.textAlign = 'left'
+      ctx.fillText(label, x + 8, pillY + pillHeight / 2 + 1)
+      ctx.restore()
     }
   }
 
@@ -837,9 +948,11 @@
       event.preventDefault()
       event.stopPropagation()
       recommendVisible = !recommendVisible
+      recommendHoverKey = ''
       recommendDirty = true
       toolbarKey = ''
       updateOverlay()
+      app()?.canvas?.setDirty?.(true, true)
     })
     recommendBar.append(toggle)
     recommendPanel = document.createElement('div')
@@ -879,10 +992,6 @@
       recommendBar.classList.remove('visible')
       recommendPanel.classList.remove('visible')
       if (recommendPanelKey !== '' || recommendPanel.children.length) recommendPanel.replaceChildren()
-      for (const [id, element] of recommendElements) {
-        element.remove()
-        recommendElements.delete(id)
-      }
       recommendPanelKey = ''
       return
     }
@@ -897,7 +1006,6 @@
     if (!recommendVisible) {
       if (recommendPanel.children.length) recommendPanel.replaceChildren()
       recommendPanelKey = ''
-      renderRecommendBoxes()
       return
     }
     const key = recommendations.map((candidate) => candidate.key).join('|')
@@ -920,87 +1028,29 @@
           selectCandidate(candidate)
         })
         card.addEventListener('mouseenter', () => {
-          recommendElements.get(candidate.key)?.classList.add('active')
+          recommendHoverKey = candidate.key
+          app()?.canvas?.setDirty?.(true, true)
         })
         card.addEventListener('mouseleave', () => {
-          recommendElements.get(candidate.key)?.classList.remove('active')
+          if (recommendHoverKey !== candidate.key) return
+          recommendHoverKey = ''
+          app()?.canvas?.setDirty?.(true, true)
         })
         return card
       })
       recommendPanel.replaceChildren(...cards)
     }
-    renderRecommendBoxes()
-  }
-
-  function renderRecommendBoxes() {
-    if (!recommendVisible) {
-      for (const [id, element] of recommendElements) {
-        element.remove()
-        recommendElements.delete(id)
-      }
-      return
-    }
-    const canvas = app()?.canvas
-    const currentGraph = graph()
-    if (!canvas?.canvas || !currentGraph) return
-    const rect = canvas.canvas.getBoundingClientRect()
-    const scale = canvas.ds?.scale || 1
-    const offset = canvas.ds?.offset || [0, 0]
-    const layer = ensureRegionLayer()
-    const seen = new Set()
-    for (const candidate of recommendations) {
-      const nodes = candidate.ids.map(graphNode).filter(Boolean)
-      if (!nodes.length) continue
-      const bounds = nodesBounds(nodes)
-      if (!bounds) continue
-      const pad = 16
-      const left = rect.left + (bounds.minX - pad + offset[0]) * scale
-      const top = rect.top + (bounds.minY - pad + offset[1]) * scale
-      const width = (bounds.maxX - bounds.minX + pad * 2) * scale
-      const height = (bounds.maxY - bounds.minY + pad * 2) * scale
-      let element = recommendElements.get(candidate.key)
-      if (!element) {
-        element = document.createElement('div')
-        element.className = 'vos-remote-recommend'
-        const badge = document.createElement('button')
-        badge.type = 'button'
-        badge.className = 'vos-remote-recommend-badge'
-        badge.addEventListener('click', (event) => {
-          event.preventDefault()
-          event.stopPropagation()
-          selectCandidate(candidate)
-        })
-        element.append(badge)
-        layer.append(element)
-        recommendElements.set(candidate.key, element)
-      }
-      seen.add(candidate.key)
-      element.style.left = `${left}px`
-      element.style.top = `${top}px`
-      element.style.width = `${width}px`
-      element.style.height = `${height}px`
-      const badge = element.firstChild
-      if (badge) {
-        badge.textContent = `${t('recommendTitle')} · ${candidate.ids.length} ${t('recommendNodes')}`
-        badge.title = candidate.summary
-      }
-    }
-    for (const [id, element] of recommendElements) {
-      if (!seen.has(id)) {
-        element.remove()
-        recommendElements.delete(id)
-      }
-    }
   }
 
   function updateOverlay() {
     loadRegions()
+    syncNativeGroups()
     if (recommendDirty) {
       recommendDirty = false
       computeRecommendations()
+      app()?.canvas?.setDirty?.(true, true)
     }
     renderToolbar()
-    renderRegionBoxes()
     renderRecommendUI()
   }
 
@@ -1028,6 +1078,12 @@
     canvas.onRender = function (...args) {
       const result = previousRender?.apply(this, args)
       scheduleOverlay()
+      return result
+    }
+    const previousDrawBackground = canvas.onDrawBackground
+    canvas.onDrawBackground = function (ctx, area) {
+      const result = previousDrawBackground?.apply(this, arguments)
+      drawRecommendations(ctx)
       return result
     }
     scheduleOverlay()
@@ -1322,6 +1378,9 @@
         name: 'Vos.RemoteSelection',
         afterConfigureGraph() {
           loadedGraph = null
+          nativeRegionGroups.clear()
+          nativeGroupFits.clear()
+          recommendHoverKey = ''
           loadRegions(true)
           toolbarKey = ''
           scheduleOverlay()
