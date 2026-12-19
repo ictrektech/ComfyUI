@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import aiohttp
 from aiohttp import web
 
-import models
+from . import models
 
 REPOSITORY_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
 ACTIVE_PHASES = {"PENDING", "DOWNLOADING", "VERIFYING"}

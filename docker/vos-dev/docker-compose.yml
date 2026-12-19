@@ -2,7 +2,7 @@
 #
 # The dev container runs the installed application's own image, so Python dependencies,
 # the patched frontend package and GPU support match it, and mounts this checkout over
-# /src. The image entrypoint python3 vos/gateway.py resolves inside /src.
+# /src. The image entrypoint python3 -m vos.gateway resolves inside /src.
 #
 # The dev container keeps its own /data: the gateway owns accounts.sqlite and maps each
 # VOS account to a workspace uid, so a second instance needs its own directory. The
@@ -14,6 +14,7 @@ services:
   comfyui-dev:
     image: ${COMFYUI_DEV_BASE_IMAGE:?run make vos-dev}
     container_name: comfyui-vos-dev
+    entrypoint: ["python3", "-m", "vos.gateway"]
     init: true
     stop_grace_period: 30s
     working_dir: /src

@@ -30,9 +30,9 @@ os.environ["COMFYUI_MODEL_INDEX"] = str(WORK / "projection")
 os.environ["COMFYUI_MODEL_HUB_MOUNT"] = str(SHARED)
 os.environ["COMFYUI_MODEL_HUB_URL"] = "http://127.0.0.1:1"
 
-sys.path.insert(0, str(ROOT / "vos"))
+sys.path.insert(0, str(ROOT))
 
-import scheduler  # noqa: E402
+import vos.scheduler as scheduler  # noqa: E402
 
 TOKEN = "a" * 64
 DRIVE = "b" * 64

@@ -17,7 +17,7 @@
 #
 # Edits and how they take effect:
 #   vos/*.html, vos/*.js    reload the page; the gateway serves them with no-cache
-#   vos/gateway.py          make vos-dev-reload
+#   vos/gateway/            make vos-dev-reload
 #   comfy/, nodes.py        make vos-dev-reload; a new account also starts a new worker
 #   vos/patch_frontend.py   make vos-dev applies it on every start; hard-reload the editor
 #
