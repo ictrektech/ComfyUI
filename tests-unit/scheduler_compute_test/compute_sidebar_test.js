@@ -1,5 +1,6 @@
 const assert = require('assert')
 const path = require('path')
+const { pathToFileURL } = require('url')
 
 global.window = global
 const headChildren = []
@@ -86,9 +87,8 @@ window.vosRemoteSelection = {
   mount(container) { mounts.push(container) },
   unmount(container) { unmounts.push(container) }
 }
-require(path.resolve(__dirname, '../../vos/compute.js'))
-
 ;(async () => {
+  await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/compute.js')).href)
   for (let i = 0; i < 20 && !registered; i++) await new Promise((resolve) => setTimeout(resolve, 10))
   assert.ok(registered, 'sidebar tab registered')
   assert.equal(registered.id, 'vos-compute')

@@ -155,6 +155,19 @@ async def call(setup, method, path, body=None):
     return response.status, (json.loads(text) if text.startswith(("{", "[")) else text)
 
 
+async def test_remote_compute_modules_are_served_as_javascript():
+    setup = await build()
+    try:
+        response = await setup.client.get(gateway.BASE + "remote-compute/entry.js")
+        assert response.status == 200
+        assert "javascript" in response.headers["Content-Type"]
+        assert "selection.js" in await response.text()
+        response = await setup.client.get(gateway.BASE + "remote-compute/package.json")
+        assert response.status == 404
+    finally:
+        await close(setup)
+
+
 async def test_credential_status_never_returns_the_token():
     setup = await build()
     try:

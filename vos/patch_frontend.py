@@ -15,7 +15,7 @@ WIDGET_SELECT = "WidgetSelect-BiVAzD8P.js"
 TREE_UTIL = "treeUtil-DQP-z4_o.js"
 
 # 1.58.5 renders the vertical sidebar rail from this fixed allow-list, so a tab
-# registered by vos/compute.js through extensionManager.registerSidebarTab() is
+# registered by vos/remote-compute/compute through extensionManager.registerSidebarTab() is
 # reachable only from the command palette. Without the entry the tab is
 # registered but never gets an icon.
 SIDEBAR_RAIL = '"visible-tab-ids":[`assets`,`apps`]'

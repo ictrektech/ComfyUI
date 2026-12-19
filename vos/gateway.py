@@ -659,8 +659,7 @@ class Gateway:
                     ).replace("</head>", f'<script src="{BASE}bridge.js" defer></script>'
                               f'<script src="{BASE}model-downloads.js"></script>'
                               f'<script src="{BASE}image-studio-models.js"></script>'
-                              f'<script src="{BASE}compute.js"></script>'
-                              f'<script src="{BASE}remote-selection.js"></script></head>', 1)
+                              f'<script type="module" src="{BASE}remote-compute/entry.js"></script></head>', 1)
                     headers.popall("Content-Length", None)
                     headers["Cache-Control"] = "no-store"
                     headers["Content-Type"] = "text/html; charset=utf-8"
@@ -747,6 +746,14 @@ def static(filename):
     return serve
 
 
+async def remote_compute_asset(request):
+    root = (VOS / "remote-compute").resolve()
+    path = (root / request.match_info["path"]).resolve()
+    if not path.is_relative_to(root) or path.suffix != ".js" or not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+
 def app():
     gateway = Gateway()
     app = web.Application(client_max_size=64 * 1024)
@@ -761,6 +768,7 @@ def app():
     app.router.add_get(BASE + "image-studio-models.js", static("image-studio-models.js"))
     app.router.add_get(BASE + "model-sources.json", static("model-sources.json"))
     app.router.add_get(BASE + "guide", static("guide.html"))
+    app.router.add_get(BASE + "remote-compute/{path:.+}", remote_compute_asset)
     async def specification(request):
         return web.FileResponse(ROOT / "openapi.yaml", headers={"Content-Type": "text/yaml; charset=utf-8"})
     app.router.add_get(BASE + "openapi.yaml", specification)
@@ -1289,8 +1297,6 @@ def add_compute(app, gateway):
     app.router.add_put(BASE + "compute/uploads/{upload_id}/{name}", compute_upload)
     app.router.add_get(BASE + "compute/selection/placements", selection_placements)
     app.router.add_post(BASE + "compute/preflight", compute_preflight)
-    app.router.add_get(BASE + "compute.js", static("compute.js"))
-    app.router.add_get(BASE + "remote-selection.js", static("remote-selection.js"))
     app.router.add_get(BASE + "compute/credential", compute_credential)
     app.router.add_put(BASE + "compute/credential", compute_credential_save)
     app.router.add_post(BASE + "compute/credential/test", compute_credential_test)

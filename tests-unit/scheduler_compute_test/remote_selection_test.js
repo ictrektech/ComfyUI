@@ -1,5 +1,6 @@
 const assert = require('assert')
 const path = require('path')
+const { pathToFileURL } = require('url')
 
 global.window = global
 const bodyChildren = []
@@ -189,7 +190,6 @@ const app = {
   }
 }
 window.comfyAPI = { app: { app }, api: { api } }
-require(path.resolve(__dirname, '../../vos/remote-selection.js'))
 
 function select(...ids) {
   canvas.selectedItems = new Set(ids.map((id) => nodes[String(id)]))
@@ -230,6 +230,7 @@ function drawNow() {
 }
 
 async function main() {
+  await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/selection.js')).href)
   await delay(120)
   assert.ok(extension, 'extension registered')
   assert.equal(extension.commands.length, 2)
