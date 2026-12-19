@@ -1,4 +1,4 @@
-import { zh } from '../i18n.js'
+import { isChinese } from '../i18n.js'
 
   const words = {
     title: ['远程计算', 'Remote compute'],
@@ -57,7 +57,7 @@ import { zh } from '../i18n.js'
     openDistributed: ['打开 Distributed 控制面板', 'Open the Distributed panel'],
     missingDistributed: ['ComfyUI-Distributed 未加载。', 'ComfyUI-Distributed is not loaded.']
   }
-export const t = (key) => words[key][zh ? 0 : 1]
+export const t = (key) => words[key][isChinese() ? 0 : 1]
   const codes = {
     UNAUTHENTICATED: 'rejected', UNAUTHORIZED: 'rejected', CREDENTIAL_REVOKED: 'rejected',
     UNREACHABLE: 'unreachable', INVALID_RESPONSE: 'invalidResponse',

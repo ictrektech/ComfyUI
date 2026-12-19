@@ -1,4 +1,13 @@
-export const zh = /^zh(?:[-_]|$)/i.test(navigator.language)
+const chinese = /^zh(?:[-_]|$)/i
+
+export function isChinese() {
+  const setting = window.comfyAPI?.app?.app?.extensionManager?.setting
+  const locale = setting?.get?.('Comfy.Locale')
+  if (typeof locale === 'string' && locale) return chinese.test(locale)
+  const documentLocale = document.documentElement?.lang
+  if (typeof documentLocale === 'string' && chinese.test(documentLocale)) return true
+  return chinese.test(navigator.language || '')
+}
 const words = {
   menu: ['在计算节点执行', 'Run on compute node'],
   noPlacements: ['没有运行中的计算节点', 'No running compute node'],
@@ -45,4 +54,4 @@ const words = {
   sidebarRemove: ['移除选区', 'Remove region'],
   close: ['关闭', 'Close']
 }
-export const t = (key) => words[key][zh ? 0 : 1]
+export const t = (key) => words[key][isChinese() ? 0 : 1]

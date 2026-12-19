@@ -139,6 +139,9 @@ window.vosRemoteSelection = {
   assert.ok(deployments.children[0].children[0].children[1].className.includes('vos-tone-ok'))
   assert.ok(deployments.children[1].children[0].children[1].className.includes('vos-tone-danger'))
   assert.equal(deployments.children[1].children[1].textContent, 'BACKEND_FAILED')
+  const { t: translate } = await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/compute/i18n.js')).href)
+  global.comfyAPI.app.app.extensionManager.setting = { get: (name) => name === 'Comfy.Locale' ? 'zh' : undefined }
+  assert.equal(translate('title'), '远程计算', 'ComfyUI locale setting selects Chinese')
   console.log('compute sidebar test passed')
 })().catch((error) => {
   console.error(error)

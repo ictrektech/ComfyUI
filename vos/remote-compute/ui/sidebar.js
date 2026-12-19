@@ -1,4 +1,4 @@
-import { t, zh } from '../i18n.js'
+import { isChinese, t } from '../i18n.js'
 import { state } from '../state.js'
 import { app, graphNode } from '../canvas.js'
 import {
@@ -144,11 +144,11 @@ function renderSidebar() {
       summary.append(sideBadge(t('toolbarMixed'), 'danger', true))
       detailText = t('mixedRegion')
     } else if (info.state === 'new' && details.analysis && !details.analysis.valid) {
-      summary.append(sideBadge(zh ? '选区不合法' : 'Invalid selection', 'danger', true))
+      summary.append(sideBadge(isChinese() ? '选区不合法' : 'Invalid selection', 'danger', true))
       detailText = details.analysis.error
     } else if (info.state === 'new') {
       summary.append(sideBadge(t('toolbarValid'), 'ok', true))
-      detailText = zh
+      detailText = isChinese()
         ? `${details.analysis.inputs} 输入 / ${details.analysis.outputs} 输出`
         : `${details.analysis.inputs} in / ${details.analysis.outputs} out`
     } else {
