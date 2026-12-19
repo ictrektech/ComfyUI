@@ -3,7 +3,10 @@
   const base = '/app/com.ictrek.comfyui/'
   const zh = /^zh(?:[-_]|$)/i.test(navigator.language)
   const words = {
-    title: ['节点部署', 'Node deployment'],
+    title: ['远程计算', 'Remote compute'],
+    deployTab: ['节点部署', 'Node deployment'],
+    regionsTab: ['远程选区', 'Remote regions'],
+    regionsUnavailable: ['远程选区模块未加载。', 'Remote regions are unavailable.'],
     close: ['关闭', 'Close'],
     loading: ['加载中…', 'Loading…'],
     saving: ['正在保存…', 'Saving…'],
@@ -99,6 +102,18 @@
       border: 0; border-radius: 4px; cursor: pointer; }
     .vos-compute-header button:hover { color: var(--vos-text);
       background: color-mix(in srgb, var(--vos-control) 45%, transparent); }
+    .vos-compute-tabs { position: sticky; top: 36px; z-index: 2; display: flex; gap: 4px;
+      padding: 8px 12px; background: var(--vos-panel); border-bottom: 1px solid var(--vos-border); }
+    .vos-compute-tab { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 28px; padding: 0 8px; font: inherit; font-size: 11px; font-weight: 500; color: var(--vos-muted);
+      cursor: pointer; border: 1px solid transparent; border-radius: 4px; background: transparent;
+      transition: color .2s, background-color .2s, border-color .2s; }
+    .vos-compute-tab:hover { color: var(--vos-text);
+      background: color-mix(in srgb, var(--vos-control) 35%, transparent); }
+    .vos-compute-tab.active { color: var(--vos-text); background: var(--vos-surface);
+      border-color: var(--vos-border); }
+    .vos-compute-tab:focus-visible { outline: 2px solid var(--primary, #3b82f6); outline-offset: 1px; }
+    .vos-compute[hidden] { display: none; }
     .vos-compute { display: flex; flex-direction: column; gap: 12px; padding: 12px; min-width: 0; }
     .vos-compute section { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 10px;
       border-radius: 8px; background: var(--vos-surface); border: 1px solid var(--vos-border);
@@ -284,8 +299,37 @@
       if (tabs) tabs.activeSidebarTabId = null
     }
     header.append(title, close)
+    const tabs = document.createElement('div')
+    tabs.className = 'vos-compute-tabs'
+    tabs.setAttribute('role', 'tablist')
+    const deployTab = document.createElement('button')
+    deployTab.type = 'button'
+    deployTab.className = 'vos-compute-tab active'
+    deployTab.setAttribute('role', 'tab')
+    deployTab.setAttribute('aria-selected', 'true')
+    const deployIcon = document.createElement('i')
+    deployIcon.className = 'vos-icon icon-[lucide--server]'
+    deployIcon.setAttribute('aria-hidden', 'true')
+    const deployLabel = document.createElement('span')
+    deployLabel.textContent = t('deployTab')
+    deployTab.append(deployIcon, deployLabel)
+    const regionsTab = document.createElement('button')
+    regionsTab.type = 'button'
+    regionsTab.className = 'vos-compute-tab'
+    regionsTab.setAttribute('role', 'tab')
+    regionsTab.setAttribute('aria-selected', 'false')
+    const regionsIcon = document.createElement('i')
+    regionsIcon.className = 'vos-icon icon-[lucide--workflow]'
+    regionsIcon.setAttribute('aria-hidden', 'true')
+    const regionsLabel = document.createElement('span')
+    regionsLabel.textContent = t('regionsTab')
+    regionsTab.append(regionsIcon, regionsLabel)
+    tabs.append(deployTab, regionsTab)
     const panel = document.createElement('div')
     panel.className = 'vos-compute'
+    const regionsPane = document.createElement('div')
+    regionsPane.className = 'vos-compute vos-compute-regions'
+    regionsPane.hidden = true
 
     const status = document.createElement('p')
     status.className = 'status'
@@ -349,7 +393,28 @@
     })
     footer.append(distributed)
     panel.append(footer)
-    shell.append(header, panel)
+    shell.append(header, tabs, panel, regionsPane)
+
+    let activeTab = 'deploy'
+    function showTab(name = activeTab) {
+      activeTab = name
+      const deploy = name === 'deploy'
+      panel.hidden = !deploy
+      regionsPane.hidden = deploy
+      deployTab.classList.toggle('active', deploy)
+      regionsTab.classList.toggle('active', !deploy)
+      deployTab.setAttribute('aria-selected', String(deploy))
+      regionsTab.setAttribute('aria-selected', String(!deploy))
+      if (deploy) {
+        window.vosRemoteSelection?.unmount?.(regionsPane)
+        return
+      }
+      const regions = window.vosRemoteSelection
+      if (regions?.mount) regions.mount(regionsPane)
+      else regionsPane.replaceChildren(emptyState(t('regionsUnavailable')))
+    }
+    deployTab.onclick = () => showTab('deploy')
+    regionsTab.onclick = () => showTab('regions')
 
     const run = (action) => action().then(load).catch((exc) => { error.textContent = exc.message })
 
@@ -564,7 +629,7 @@
     }
 
     refresh.onclick = load
-    return { element: shell, load }
+    return { element: shell, load, showTab }
   }
 
   let panel
@@ -580,6 +645,7 @@
     if (!panel) panel = buildPanel()
     root.replaceChildren(panel.element)
     panel.load()
+    panel.showTab()
   }
 
   async function start() {

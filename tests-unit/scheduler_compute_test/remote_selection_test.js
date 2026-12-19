@@ -435,6 +435,125 @@ async function main() {
   assert.equal(graph.extra.vosRemoteRegions.length, 1, 'deleting native group removes region binding')
   assert.equal(graph._groups.length, 1)
   assert.equal(graph._groups[0], groupA)
+
+  const walk = (root, visit) => {
+    visit(root)
+    for (const child of root.children || []) walk(child, visit)
+  }
+  const findAll = (root, tagName) => {
+    const found = []
+    walk(root, (item) => { if (item.tagName === tagName) found.push(item) })
+    return found
+  }
+  const findButton = (root, label) => {
+    let found = null
+    walk(root, (item) => {
+      if (!found && item.tagName === 'BUTTON' && item.title === label) found = item
+    })
+    return found
+  }
+
+  const sidebarRoot = makeElement('div')
+  sidebarRoot.isConnected = true
+  window.vosRemoteSelection.mount(sidebarRoot)
+  await delay(30)
+  canvas.selectedItems = new Set()
+  canvas.onSelectionChange?.({})
+  await delay(30)
+  assert.equal(sidebarRoot.children.length, 3, 'sidebar shows selection, regions and recommendations')
+  let [currentSection, savedSection, recommendSection] = sidebarRoot.children
+  assert.ok(currentSection.className.includes('vos-remote-section-green'))
+  assert.ok(savedSection.className.includes('vos-remote-section-blue'))
+  assert.ok(recommendSection.className.includes('vos-remote-section-yellow'))
+  assert.ok(findAll(currentSection, 'DIV').some((el) => el.className === 'vos-empty'),
+    'empty selection hint shown')
+  const savedList = findAll(savedSection, 'DIV').find((el) => el.className === 'vos-list')
+  assert.equal(savedList.children.length, 1, 'saved region listed')
+  const recList = findAll(recommendSection, 'DIV').find((el) => el.className === 'vos-list')
+  assert.ok(recList && recList.children.length >= 1, 'recommendations listed in sidebar')
+  assert.ok(findButton(recommendSection, 'Show markers') || findButton(recommendSection, 'Hide markers'),
+    'sidebar exposes the marker toggle')
+
+  savedSection = sidebarRoot.children[1]
+  let savedCard = findAll(savedSection, 'DIV').find((el) => el.className.includes('vos-remote-side-region'))
+  let savedSelect = findAll(savedCard, 'SELECT')[0]
+  assert.equal(savedSelect.value, 'a'.repeat(32))
+  savedSelect.value = 'b'.repeat(32)
+  savedSelect.events.change()
+  await delay(30)
+  assert.equal(graph.extra.vosRemoteRegions[0].deployment_id, 'b'.repeat(32))
+  assert.equal(graph.extra.vosRemoteRegions[0].label, 'gpu2 :8189')
+  savedSection = sidebarRoot.children[1]
+  savedCard = findAll(savedSection, 'DIV').find((el) => el.className.includes('vos-remote-side-region'))
+  assert.equal(findButton(savedCard, 'Select and focus'), null, 'saved region has no focus button')
+  assert.ok(savedCard.className.includes('vos-remote-side-link'), 'saved region card is clickable')
+  savedCard.onclick()
+  await delay(30)
+  assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['2', '3'])
+  currentSection = sidebarRoot.children[0]
+  assert.ok(findButton(currentSection, 'Clear binding'), 'bound selection offers clear binding')
+  let currentSelect = findAll(currentSection, 'SELECT')[0]
+  assert.equal(currentSelect.value, 'b'.repeat(32))
+
+  recommendSection = sidebarRoot.children[2]
+  let markerToggle = findButton(recommendSection, 'Show markers') || findButton(recommendSection, 'Hide markers')
+  if (markerToggle.title === 'Hide markers') {
+    markerToggle.onclick()
+    await delay(30)
+    recommendSection = sidebarRoot.children[2]
+    markerToggle = findButton(recommendSection, 'Show markers')
+  }
+  assert.ok(markerToggle)
+  markerToggle.onclick()
+  await delay(30)
+  ops = drawNow()
+  assert.ok(ops.filter((op) => op[0] === 'roundRect').length >= 2, 'sidebar toggle shows markers')
+  recommendSection = sidebarRoot.children[2]
+  assert.ok(findButton(recommendSection, 'Hide markers'), 'sidebar toggle reflects visible markers')
+
+  select(6)
+  await delay(30)
+  currentSection = sidebarRoot.children[0]
+  const complete = findButton(currentSection, 'Complete selection')
+  assert.ok(complete, 'invalid selection offers completion in sidebar')
+  complete.onclick()
+  await delay(30)
+  assert.deepEqual([...canvas.selectedItems].map((item) => String(item.id)).sort(), ['6', '7'])
+  currentSection = sidebarRoot.children[0]
+  currentSelect = findAll(currentSection, 'SELECT')[0]
+  assert.equal(currentSelect.value, '')
+  currentSelect.value = 'b'.repeat(32)
+  currentSelect.events.change()
+  await delay(30)
+  assert.equal(graph.extra.vosRemoteRegions.length, 2, 'binding current selection saves a region')
+  savedSection = sidebarRoot.children[1]
+  const savedCards = findAll(savedSection, 'DIV').filter((el) => el.className.includes('vos-remote-side-region'))
+  assert.equal(savedCards.length, 2)
+  const removeSecond = findButton(savedCards[1], 'Remove region')
+  assert.ok(removeSecond)
+  removeSecond.onclick()
+  await delay(30)
+  assert.equal(graph.extra.vosRemoteRegions.length, 1, 'sidebar removes a saved region')
+  assert.equal(graph._groups.length, 1)
+
+  select(2, 3)
+  await delay(30)
+  currentSection = sidebarRoot.children[0]
+  const clear = findButton(currentSection, 'Clear binding')
+  assert.ok(clear)
+  clear.onclick()
+  await delay(30)
+  assert.equal(graph.extra.vosRemoteRegions.length, 0, 'sidebar can clear the current region binding')
+
+  recommendSection = sidebarRoot.children[2]
+  const recommendCard = findAll(recommendSection, 'DIV')
+    .find((el) => el.className.includes('vos-remote-side-recommend'))
+  assert.ok(recommendCard, 'recommend card rendered after clearing regions')
+  assert.equal(findAll(recommendCard, 'BUTTON').length, 0, 'recommend card has no focus button')
+  recommendCard.onclick()
+  await delay(30)
+  assert.ok(canvas.selectedItems.size > 0, 'clicking a recommend card selects its nodes')
+  window.vosRemoteSelection.unmount(sidebarRoot)
 }
 
 main().then(() => process.exit(0)).catch((error) => {

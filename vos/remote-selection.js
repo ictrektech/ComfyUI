@@ -53,6 +53,12 @@
     recommendEmpty: ['暂无推荐选区', 'No recommended regions'],
     recommendCard: ['推荐', 'Recommended'],
     recommendNodes: ['个节点', 'nodes'],
+    sidebarCurrent: ['当前选区', 'Current selection'],
+    sidebarRegions: ['已保存的远程选区', 'Saved remote regions'],
+    sidebarNoSelection: ['在画布框选节点，或从下方选区列表选择。', 'Select nodes on the canvas, or choose a region below.'],
+    sidebarNoRegions: ['还没有保存的远程选区。', 'No saved remote regions yet.'],
+    sidebarSelect: ['选择并定位', 'Select and focus'],
+    sidebarRemove: ['移除选区', 'Remove region'],
     close: ['关闭', 'Close']
   }
   const t = (key) => words[key][zh ? 0 : 1]
@@ -80,6 +86,9 @@
   let graphHooked = false
   let nativeSyncRunning = false
   let preservePopoverOnSelection = false
+  let sidebarContainer = null
+  let sidebarKey = ''
+  let sidebarGraph = null
   const nativeRegionGroups = new Map()
   const nativeGroupFits = new Map()
 
@@ -143,6 +152,26 @@
       .vos-remote-recommend-card strong { font-size: 12px; font-weight: 600; color: #f6d365; }
       .vos-remote-recommend-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .vos-remote-recommend-card small { opacity: .7; }
+      .vos-remote-side-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+      .vos-remote-side-summary .vos-badge { max-width: 100%; }
+      .vos-compute section.vos-remote-section-green {
+        border-color: color-mix(in srgb, #6bd06b 35%, var(--vos-border));
+        background: color-mix(in srgb, #6bd06b 5%, var(--vos-surface)); }
+      .vos-compute section.vos-remote-section-green .vos-section-icon,
+      .vos-compute section.vos-remote-section-green .vos-section-label { color: #6bd06b; }
+      .vos-compute section.vos-remote-section-blue {
+        border-color: color-mix(in srgb, #6aa9ff 35%, var(--vos-border));
+        background: color-mix(in srgb, #6aa9ff 5%, var(--vos-surface)); }
+      .vos-compute section.vos-remote-section-blue .vos-section-icon,
+      .vos-compute section.vos-remote-section-blue .vos-section-label { color: #8ec5ff; }
+      .vos-compute section.vos-remote-section-yellow {
+        border-color: color-mix(in srgb, #f0ad4e 35%, var(--vos-border));
+        background: color-mix(in srgb, #f0ad4e 5%, var(--vos-surface)); }
+      .vos-compute section.vos-remote-section-yellow .vos-section-icon,
+      .vos-compute section.vos-remote-section-yellow .vos-section-label { color: #f6d365; }
+      .vos-remote-side-link { cursor: pointer; }
+      .vos-remote-side-link:focus-visible { outline: 2px solid var(--primary, #3b82f6); outline-offset: 1px; }
+      .vos-remote-side-link:hover .vos-item-title { color: var(--vos-text); }
     `
     document.head.append(element)
   }
@@ -546,6 +575,15 @@
     return `${t('toolbarRegion')} · ${label}`
   }
 
+  function regionPlacementLabel(region) {
+    const placement = placements.find((entry) => entry.deployment_id === region.deployment_id)
+    if (placement) return placement.label
+    if (region.deployment_id) {
+      return `${region.label || region.deployment_id} (${t('toolbarMissing')})`
+    }
+    return t('toolbarUnbound')
+  }
+
   function selectedRemoteRegion(canvas) {
     const items = canvas?.selectedItems ? [...canvas.selectedItems] : []
     for (const item of items) {
@@ -914,21 +952,10 @@
     }, true)
   }
 
-  function renderToolbar() {
-    if (popoverMode !== 'remote') {
-      if (toolbar) toolbar.classList.remove('visible')
-      return
-    }
-    const canvas = app()?.canvas
+  function selectionDetails(canvas) {
     const context = selectionContext(canvas)
     const ids = context.ids
-    if (!ids.length) {
-      popoverMode = null
-      if (toolbar) toolbar.classList.remove('visible')
-      toolbarKey = ''
-      return
-    }
-    ensureToolbar()
+    if (!ids.length) return { context, ids, info: null, analysis: null, completion: null }
     const info = context.groupRegion
       ? { state: 'region', region: context.groupRegion } : findRegionForSelection(ids)
     let analysis = null
@@ -938,6 +965,24 @@
       analysis = analyzeGroup(ids, data)
       if (!analysis.valid) completion = completeGroup(ids, data)
     }
+    return { context, ids, info, analysis, completion }
+  }
+
+  function renderToolbar() {
+    if (popoverMode !== 'remote') {
+      if (toolbar) toolbar.classList.remove('visible')
+      return
+    }
+    const canvas = app()?.canvas
+    const details = selectionDetails(canvas)
+    const { ids, info, analysis, completion } = details
+    if (!ids.length) {
+      popoverMode = null
+      if (toolbar) toolbar.classList.remove('visible')
+      toolbarKey = ''
+      return
+    }
+    ensureToolbar()
     const key = ids.join(',') + '|' + info.state + '|' + (info.region?.id || '') + '|'
       + (info.region?.deployment_id || '') + '|' + (info.region?.label || '') + '|'
       + placements.map((placement) => placement.deployment_id + ':' + placement.label).join(',') + '|'
@@ -1094,6 +1139,14 @@
     centerNodes(nodes)
   }
 
+  function toggleRecommendMarkers() {
+    recommendVisible = !recommendVisible
+    recommendHoverKey = ''
+    recommendPanelKey = ''
+    app()?.canvas?.setDirty?.(true, true)
+    updateOverlay()
+  }
+
   function buildRecommendHeader() {
     const header = document.createElement('div')
     header.className = 'vos-remote-recommend-header'
@@ -1120,11 +1173,7 @@
     toggle.addEventListener('click', (event) => {
       event.preventDefault()
       event.stopPropagation()
-      recommendVisible = !recommendVisible
-      recommendHoverKey = ''
-      recommendPanelKey = ''
-      app()?.canvas?.setDirty?.(true, true)
-      updateOverlay()
+      toggleRecommendMarkers()
     })
     header.append(heading, toggle)
     return header
@@ -1188,6 +1237,321 @@
     placePopover(recommendPanel, rebuilt)
   }
 
+  function sideIcon(className, iconName) {
+    const icon = document.createElement('i')
+    icon.className = `${className} icon-[lucide--${iconName}]`
+    icon.setAttribute('aria-hidden', 'true')
+    return icon
+  }
+
+  function sideBadge(text, tone = '', state = false) {
+    const badge = document.createElement('span')
+    badge.className = 'vos-badge' + (state ? ' vos-state' : '') + (tone ? ` vos-tone-${tone}` : '')
+    badge.textContent = text
+    badge.title = text
+    return badge
+  }
+
+  function sideSection(title, iconName, count, tone = '') {
+    const box = document.createElement('section')
+    if (tone) box.className = `vos-remote-section-${tone}`
+    const heading = document.createElement('h3')
+    const group = document.createElement('span')
+    group.className = 'vos-section-title'
+    group.append(sideIcon('vos-section-icon', iconName))
+    const label = document.createElement('span')
+    label.className = 'vos-section-label'
+    label.textContent = title
+    group.append(label)
+    if (count) group.append(sideBadge(String(count)))
+    heading.append(group)
+    box.append(heading)
+    return { box, heading, group }
+  }
+
+  function sideButton(className, iconName, label, onClick) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    if (className) button.className = className
+    const text = document.createElement('span')
+    text.textContent = label
+    button.append(sideIcon('vos-icon', iconName), text)
+    button.title = label
+    button.setAttribute('aria-label', label)
+    if (onClick) button.onclick = onClick
+    return button
+  }
+
+  function sideDetail(text, title = text) {
+    const detail = document.createElement('div')
+    detail.className = 'vos-item-detail'
+    detail.textContent = text
+    detail.title = title
+    return detail
+  }
+
+  function sideEmpty(text) {
+    const empty = document.createElement('div')
+    empty.className = 'vos-empty'
+    empty.textContent = text
+    return empty
+  }
+
+  function sideSelect(labelText, options, value, disabled, onChange) {
+    const label = document.createElement('label')
+    label.textContent = labelText
+    const select = document.createElement('select')
+    select.setAttribute('aria-label', labelText)
+    for (const [optionValue, text] of options) {
+      const option = document.createElement('option')
+      option.value = optionValue
+      option.textContent = text
+      select.append(option)
+    }
+    select.value = value
+    select.disabled = !!disabled
+    if (onChange) select.addEventListener('change', () => onChange(select.value))
+    label.append(select)
+    return label
+  }
+
+  function placementOptions(includeNone, current) {
+    const options = []
+    if (includeNone) options.push(['', t('toolbarNone')])
+    for (const placement of placements) {
+      options.push([placement.deployment_id, placement.label])
+    }
+    if (current?.deployment_id && !placements.some((entry) => entry.deployment_id === current.deployment_id)) {
+      options.push([current.deployment_id,
+        `${current.label || current.deployment_id} (${t('toolbarMissing')})`])
+    }
+    return options
+  }
+
+  function applyCurrentPlacement(value) {
+    const details = selectionDetails(app()?.canvas)
+    const info = details.info
+    if (!info || info.state === 'none' || info.state === 'mixed') return
+    if (info.state === 'new' && !details.analysis?.valid) return
+    const placement = placements.find((entry) => entry.deployment_id === value) || null
+    if (info.state === 'new' && !placement) return
+    const ids = info.state === 'region' ? info.region.nodes : details.ids
+    const nodes = ids.map(graphNode).filter(Boolean)
+    try {
+      assignSelection(nodes, placement)
+    } catch (error) {
+      failure(t('failedTitle'), error?.message || String(error))
+    }
+  }
+
+  function rebindRegion(region, value) {
+    const placement = placements.find((entry) => entry.deployment_id === value)
+    if (!placement) return
+    updateRegionPlacement(region, placement)
+    persistRegions()
+    toolbarKey = ''
+    updateOverlay()
+  }
+
+  function removeSavedRegion(region) {
+    removeRegion(region.id)
+    persistRegions()
+    toolbarKey = ''
+    updateOverlay()
+  }
+
+  function focusRegion(region) {
+    const nodes = region.nodes.map(graphNode).filter(Boolean)
+    if (!nodes.length) return
+    selectNodeIds(region.nodes)
+    centerNodes(nodes)
+  }
+
+  function sidebarKeyFor(details) {
+    const info = details.info
+    return [
+      details.ids.join(','),
+      info?.state || 'none',
+      info?.region?.id || '',
+      info?.region?.deployment_id || '',
+      info?.region?.label || '',
+      details.analysis
+        ? `${details.analysis.valid}|${details.analysis.error || ''}|${details.analysis.inputs}|${details.analysis.outputs}`
+        : '',
+      details.completion ? details.completion.ids.slice().sort().join(',') : '',
+      placements.map((entry) => `${entry.deployment_id}:${entry.label}`).join('|'),
+      regions.map((region) => `${region.id}:${region.nodes.join(',')}:${region.deployment_id}:${region.label}`).join('|'),
+      recommendations.map((candidate) => `${candidate.key}:${candidate.ids.length}:${candidate.summary}:${candidate.detail}`).join('|'),
+      recommendVisible ? '1' : '0'
+    ].join('\n')
+  }
+
+  function renderSidebar() {
+    if (!sidebarContainer || sidebarContainer.isConnected === false) return
+    if (loadedGraph !== sidebarGraph) {
+      sidebarGraph = loadedGraph
+      sidebarKey = ''
+    }
+    const details = selectionDetails(app()?.canvas)
+    const key = sidebarKeyFor(details)
+    if (key === sidebarKey) return
+    sidebarKey = key
+    const boxes = []
+
+    const current = sideSection(t('sidebarCurrent'), 'mouse-pointer-click', details.ids.length || null, 'green')
+    if (!details.ids.length) {
+      current.box.append(sideEmpty(t('sidebarNoSelection')))
+    } else {
+      const info = details.info
+      const summary = document.createElement('div')
+      summary.className = 'vos-remote-side-summary'
+      let detailText = ''
+      if (info.state === 'mixed') {
+        summary.append(sideBadge(t('toolbarMixed'), 'danger', true))
+        detailText = t('mixedRegion')
+      } else if (info.state === 'new' && details.analysis && !details.analysis.valid) {
+        summary.append(sideBadge(zh ? '选区不合法' : 'Invalid selection', 'danger', true))
+        detailText = details.analysis.error
+      } else if (info.state === 'new') {
+        summary.append(sideBadge(t('toolbarValid'), 'ok', true))
+        detailText = zh
+          ? `${details.analysis.inputs} 输入 / ${details.analysis.outputs} 输出`
+          : `${details.analysis.inputs} in / ${details.analysis.outputs} out`
+      } else {
+        const placement = placements.find((entry) => entry.deployment_id === info.region.deployment_id)
+        if (!placement) {
+          summary.append(sideBadge(t('toolbarMissing'), 'danger', true))
+        } else {
+          summary.append(sideBadge(t('toolbarValid'), 'ok', true))
+        }
+        detailText = `${t('toolbarRunOn')} ${regionPlacementLabel(info.region)}`
+      }
+      current.box.append(summary)
+      if (detailText) current.box.append(sideDetail(detailText))
+      if (info.state !== 'mixed'
+        && !(info.state === 'new' && details.analysis && !details.analysis.valid)) {
+        const options = placementOptions(true, info.region)
+        const value = info.region?.deployment_id || ''
+        current.box.append(sideSelect(t('toolbarRunOn'), options, value, false, applyCurrentPlacement))
+      }
+      const actions = document.createElement('div')
+      actions.className = 'row'
+      if (details.completion) {
+        actions.append(sideButton('primary', 'check', t('completeSelection'), () => {
+          selectNodeIds(details.completion.ids, true)
+        }))
+      }
+      if (info.state === 'region') {
+        actions.append(sideButton('danger', 'x', t('toolbarClear'), () => {
+          removeSavedRegion(info.region)
+        }))
+      }
+      if (actions.children.length) current.box.append(actions)
+    }
+    boxes.push(current.box)
+
+    const saved = sideSection(t('sidebarRegions'), 'workflow', regions.length, 'blue')
+    if (!regions.length) {
+      saved.box.append(sideEmpty(t('sidebarNoRegions')))
+    } else {
+      const list = document.createElement('div')
+      list.className = 'vos-list'
+      for (const region of regions) {
+        const card = document.createElement('div')
+        card.className = 'vos-item vos-deployment vos-remote-side-region vos-remote-side-link'
+        card.setAttribute('role', 'button')
+        card.setAttribute('tabindex', '0')
+        card.setAttribute('aria-label', t('sidebarSelect'))
+        card.onclick = (event) => {
+          if (event?.target?.closest?.('button, select, label, option')) return
+          focusRegion(region)
+        }
+        card.onkeydown = (event) => {
+          if (event.target !== card || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
+          focusRegion(region)
+        }
+        const line = document.createElement('div')
+        line.className = 'vos-item-line'
+        const title = regionGroupTitle(region)
+        const name = document.createElement('span')
+        name.className = 'vos-item-title'
+        name.textContent = title
+        name.title = title
+        line.append(name, sideBadge(`${region.nodes.length} ${t('recommendNodes')}`))
+        const nodeSummary = region.nodes.map((id) => {
+          const node = graphNode(id)
+          return node?.title || ('#' + id)
+        }).join(' · ')
+        const select = sideSelect(t('toolbarRunOn'), placementOptions(false, region),
+          region.deployment_id || '', !placements.length, (value) => rebindRegion(region, value))
+        const actions = document.createElement('div')
+        actions.className = 'vos-item-actions'
+        actions.append(sideButton('danger', 'trash-2', t('sidebarRemove'), () => removeSavedRegion(region)))
+        card.append(line, sideDetail(nodeSummary), select, actions)
+        list.append(card)
+      }
+      saved.box.append(list)
+    }
+    boxes.push(saved.box)
+
+    const rec = sideSection(t('recommendTitle'), 'sparkles', recommendations.length, 'yellow')
+    const toggle = sideButton('', recommendVisible ? 'eye-off' : 'eye',
+      recommendVisible ? t('recommendHide') : t('recommendShow'), toggleRecommendMarkers)
+    rec.heading.append(toggle)
+    if (!recommendations.length) {
+      rec.box.append(sideEmpty(t('recommendEmpty')))
+    } else {
+      const list = document.createElement('div')
+      list.className = 'vos-list'
+      recommendations.forEach((candidate, index) => {
+        const card = document.createElement('div')
+        card.className = 'vos-item vos-deployment vos-remote-side-recommend vos-remote-side-link'
+        card.setAttribute('role', 'button')
+        card.setAttribute('tabindex', '0')
+        card.setAttribute('aria-label', t('sidebarSelect'))
+        card.onclick = () => selectCandidate(candidate)
+        card.onkeydown = (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return
+          event.preventDefault()
+          selectCandidate(candidate)
+        }
+        const line = document.createElement('div')
+        line.className = 'vos-item-line'
+        const name = document.createElement('span')
+        name.className = 'vos-item-title'
+        name.textContent = `${t('recommendCard')} ${index + 1} · ${candidate.ids.length} ${t('recommendNodes')}`
+        name.title = name.textContent
+        line.append(name)
+        card.append(line, sideDetail(candidate.summary), sideDetail(candidate.detail))
+        list.append(card)
+      })
+      rec.box.append(list)
+    }
+    boxes.push(rec.box)
+    sidebarContainer.replaceChildren(...boxes)
+  }
+
+  function mountSidebar(container) {
+    sidebarContainer = container
+    sidebarKey = ''
+    sidebarGraph = loadedGraph
+    loadRegions()
+    if (recommendDirty) {
+      recommendDirty = false
+      computeRecommendations()
+      app()?.canvas?.setDirty?.(true, true)
+    }
+    renderSidebar()
+    refreshPlacements()
+  }
+
+  function unmountSidebar(container) {
+    if (container && sidebarContainer !== container) return
+    sidebarContainer = null
+    sidebarKey = ''
+  }
+
   function updateOverlay() {
     loadRegions()
     syncNativeGroups()
@@ -1198,6 +1562,7 @@
     }
     renderToolbar()
     renderRecommendUI()
+    renderSidebar()
   }
 
   function scheduleOverlay() {
@@ -1611,6 +1976,11 @@
       console.error('VOS remote selection registration failed', error)
       return false
     }
+  }
+
+  window.vosRemoteSelection = {
+    mount: mountSidebar,
+    unmount: unmountSidebar
   }
 
   function start() {
