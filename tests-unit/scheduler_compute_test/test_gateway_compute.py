@@ -33,10 +33,10 @@ os.environ["COMFYUI_MODEL_HUB_URL"] = "http://127.0.0.1:1"
 os.environ.pop("COMFYUI_SCHEDULER_URL", None)
 os.environ.pop("COMFYUI_SCHEDULER_TOKEN", None)
 
-sys.path.insert(0, str(ROOT / "vos"))
+sys.path.insert(0, str(ROOT))
 
-import gateway  # noqa: E402
-import scheduler  # noqa: E402
+import vos.gateway as gateway  # noqa: E402
+import vos.scheduler as scheduler  # noqa: E402
 
 TOKEN = "a" * 64
 DEPLOYMENT = "a" * 32
@@ -125,8 +125,8 @@ async def build(admin=True):
     await server.start_server()
 
     gateway.SCHEDULER.update(url=f"http://127.0.0.1:{server.port}", token=TOKEN, source="saved")
-    gateway.HUB = f"http://127.0.0.1:{server.port}"
-    gateway.IMAGE_STUDIO = f"http://127.0.0.1:{server.port}"
+    gateway.config.HUB = f"http://127.0.0.1:{server.port}"
+    gateway.config.IMAGE_STUDIO = f"http://127.0.0.1:{server.port}"
     CONTROL["state"] = "ok"
     CONTROL["requests"].clear()
     CONTROL.pop("studio_models", None)
@@ -153,6 +153,19 @@ async def call(setup, method, path, body=None):
                       else request(PREFIX + path))
     text = await response.text()
     return response.status, (json.loads(text) if text.startswith(("{", "[")) else text)
+
+
+async def test_remote_compute_modules_are_served_as_javascript():
+    setup = await build()
+    try:
+        response = await setup.client.get(gateway.BASE + "remote-compute/entry.js")
+        assert response.status == 200
+        assert "javascript" in response.headers["Content-Type"]
+        assert "selection.js" in await response.text()
+        response = await setup.client.get(gateway.BASE + "remote-compute/package.json")
+        assert response.status == 404
+    finally:
+        await close(setup)
 
 
 async def test_credential_status_never_returns_the_token():
@@ -411,13 +424,13 @@ async def test_run_drives_the_deployed_worker_and_returns_its_images():
 async def test_model_reader_runs_in_the_shared_mount_group():
     # NFSv4 grants weight access through the primary group only, so the reader
     # process must start in the mount's group rather than its own.
-    assert gateway.shared_model_gid() == gateway.SHARED.stat().st_gid
-    original = gateway.SHARED
-    gateway.SHARED = Path(tempfile.mkdtemp()) / "absent"
+    assert gateway.shared_model_gid() == gateway.config.SHARED.stat().st_gid
+    original = gateway.config.SHARED
+    gateway.config.SHARED = Path(tempfile.mkdtemp()) / "absent"
     try:
         assert gateway.shared_model_gid() is None
     finally:
-        gateway.SHARED = original
+        gateway.config.SHARED = original
 
 
 def test_master_origin_uses_the_internal_gateway_port_of_the_forwarded_host():
@@ -436,9 +449,9 @@ def test_bundled_nodes_points_the_distributed_master_at_the_editor_scope(tmp_pat
     (pack / "gpu_config.json").write_text(json.dumps({"workers": [{"id": "kept"}]}))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    original = gateway.VOS
-    gateway.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
-    gateway.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
+    original = gateway.config.VOS
+    gateway.config.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
+    gateway.config.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
     monkeypatch.setattr(os, "chown", lambda *args: None)
     try:
         uid = os.getuid()
@@ -446,7 +459,7 @@ def test_bundled_nodes_points_the_distributed_master_at_the_editor_scope(tmp_pat
                                               "https://10.0.0.9:1180/app/com.ictrek.comfyui", "user@example")
         settings = json.loads((nodes / "ComfyUI-Distributed" / "gpu_config.json").read_text())
     finally:
-        gateway.VOS = original
+        gateway.config.VOS = original
     assert settings["master"]["host"] == (
         "https://10.0.0.9:1180/app/com.ictrek.comfyui/editor/workspace/"
         + gateway.workspace_scope("user@example"))
@@ -535,9 +548,9 @@ def test_bundled_nodes_keeps_the_worker_list(tmp_path, monkeypatch):
     os.utime(pack, (1, 1))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    original = gateway.VOS
-    gateway.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
-    gateway.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
+    original = gateway.config.VOS
+    gateway.config.VOS = type("Vos", (), {"__truediv__": lambda self, name: vendor})()
+    gateway.config.PACKS = {"ComfyUI-GGUF": False, "ComfyUI-Distributed": True}
     monkeypatch.setattr(os, "chown", lambda *args: None)
     instance = gateway.Gateway.__new__(gateway.Gateway)
     origin = "http://10.0.0.9:1182/app/com.ictrek.comfyui"
@@ -551,7 +564,7 @@ def test_bundled_nodes_keeps_the_worker_list(tmp_path, monkeypatch):
         gateway.Gateway.bundled_nodes(instance, workspace, os.getuid(), origin, "user@example")
         assert json.loads(config.read_text())["workers"] == [{"id": "kept"}]
     finally:
-        gateway.VOS = original
+        gateway.config.VOS = original
 
 
 async def test_distributed_workers_follow_running_deployments(tmp_path, monkeypatch):
@@ -735,7 +748,7 @@ async def test_run_subgraph_uploads_inputs_and_returns_artifacts():
         assert seen["inputs"] == {"vos_in.pt": b"input-bytes"}
         assert seen["start"]["inputs"] == ["vos_in.pt"]
         assert seen["start"]["artifacts"] == ["vos_out.pt"]
-        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+        assert not (gateway.config.COMPUTE_UPLOADS / upload_id).exists()
     finally:
         await close(setup)
         await server.close()
@@ -824,7 +837,7 @@ async def test_run_images_uploads_input_and_returns_saved_images():
         assert body["images"] == [base64.b64encode(b"pngdata").decode()]
         assert b"vos_in.png" in seen["upload"] and b"pngupload" in seen["upload"]
         assert seen["start"]["parameters"] == {"7": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}}
-        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+        assert not (gateway.config.COMPUTE_UPLOADS / upload_id).exists()
     finally:
         await close(setup)
         await server.close()
@@ -876,7 +889,7 @@ async def test_run_job_cleans_uploads_on_bad_request():
             "uploads": [{"upload": upload_id, "name": "vos_in.pt"}],
             "artifacts": ["../escape.pt"]})
         assert response.status == 400
-        assert not (gateway.COMPUTE_UPLOADS / upload_id).exists()
+        assert not (gateway.config.COMPUTE_UPLOADS / upload_id).exists()
     finally:
         await close(setup)
 
@@ -893,7 +906,7 @@ async def test_cleanup_compute_uploads_removes_only_old_directories(tmp_path, mo
     new_file.write_bytes(b"new")
     old_time = 100
     os.utime(old_file, (old_time, old_time))
-    monkeypatch.setattr(gateway, "COMPUTE_UPLOADS", root)
+    monkeypatch.setattr(gateway.config, "COMPUTE_UPLOADS", root)
     gateway.cleanup_compute_uploads()
     assert not old.exists()
     assert new_file.read_bytes() == b"new"
@@ -979,6 +992,6 @@ async def test_compute_upload_accepts_chunk_larger_than_app_limit():
             f"{gateway.BASE}compute/uploads/{upload_id}/vos_in.pt?offset=0",
             data=content, headers=headers)
         assert response.status == 200
-        assert (gateway.COMPUTE_UPLOADS / upload_id / "vos_in.pt").read_bytes() == content
+        assert (gateway.config.COMPUTE_UPLOADS / upload_id / "vos_in.pt").read_bytes() == content
     finally:
         await close(setup)

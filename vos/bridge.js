@@ -55,6 +55,7 @@
       if (setting?.get('Comfy.Locale') !== undefined) {
         const target = nativeLocale()
         if (setting.get('Comfy.Locale') !== target) await setting.set('Comfy.Locale', target)
+        window.dispatchEvent(new CustomEvent('vos-locale-change', { detail: { locale: value } }))
         return
       }
       await delay(125)

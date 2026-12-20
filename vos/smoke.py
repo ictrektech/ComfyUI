@@ -7,6 +7,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from aiohttp import ClientSession, FormData, web
 from aiohttp.test_utils import TestServer
 
@@ -78,8 +82,8 @@ async def main():
         os.environ["COMFYUI_MODEL_INDEX"] = str(root / "catalog")
         # Workers can traverse the VOS storage mount to the read-only model index.
         os.chmod(root, 0o755)
-        import gateway
-        from downloads import model_request, repository_files
+        from vos import gateway
+        from vos.downloads import model_request, repository_files
         lotus = "lotus-depth-d-v1-1.safetensors"
         from_hf = {"name": lotus, "directory": "diffusion_models",
                    "url": f"https://huggingface.co/Comfy-Org/lotus/resolve/main/{lotus}"}
