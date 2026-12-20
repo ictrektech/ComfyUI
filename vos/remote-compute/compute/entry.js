@@ -16,12 +16,25 @@ let tab
     panel.showTab(activeTab ?? panel.getActiveTab?.())
   }
 
-  function refreshLocale() {
+  function refreshTabLabels() {
+    const title = t('title')
     if (tab) {
-      tab.title = t('title')
-      tab.tooltip = tab.title
+      tab.title = title
+      tab.tooltip = title
+      tab.label = title
     }
-    if (rootElement) {
+    const tabs = sidebarTabStore()
+    const stored = tabs?.sidebarTabs?.find?.((entry) => entry.id === 'vos-compute')
+    if (stored && stored !== tab) {
+      stored.title = title
+      stored.tooltip = title
+      stored.label = title
+    }
+  }
+
+  function refreshLocale() {
+    refreshTabLabels()
+    if (rootElement?.isConnected) {
       const activeTab = panel?.getActiveTab?.()
       panel = null
       draw(rootElement, activeTab)
@@ -37,6 +50,7 @@ let tab
           icon: 'pi pi-cloud-upload',
           title: t('title'),
           tooltip: t('title'),
+          label: t('title'),
           type: 'custom',
           render: draw
         }

@@ -160,6 +160,7 @@ window.vosRemoteSelection = {
   configuredLocale = 'zh-TW'
   localeListener({ id: 'Comfy.Locale' })
   assert.equal(changedTo, 'zh-TW', 'locale change notifies rendered UI')
+  assert.equal(registered.label, '遠端計算', 'sidebar tab label follows locale changes')
   console.log('compute sidebar test passed')
 })().catch((error) => {
   console.error(error)

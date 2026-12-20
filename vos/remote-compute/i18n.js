@@ -183,16 +183,31 @@ export function locale() {
   return normalizeLocale(navigator.language || documentLocale || 'en')
 }
 
+function notifyLocale() {
+  const current = locale()
+  for (const listener of [...listeners]) listener(current)
+}
+
 function hookLocaleChange() {
   if (hooked) return
   const setting = window.comfyAPI?.app?.app?.extensionManager?.setting
-  if (typeof setting?.onSettingChanged !== 'function') return
+  if (!setting) return
   hooked = true
-  setting.onSettingChanged((event) => {
-    if (event?.id !== 'Comfy.Locale') return
+  window.addEventListener?.('vos-locale-change', notifyLocale)
+  if (typeof setting.onSettingChanged === 'function') {
+    setting.onSettingChanged((event) => {
+      if (event?.id === 'Comfy.Locale') notifyLocale()
+    })
+    return
+  }
+  let previous = locale()
+  const timer = setInterval(() => {
     const current = locale()
+    if (current === previous) return
+    previous = current
     for (const listener of [...listeners]) listener(current)
-  })
+  }, 1000)
+  timer?.unref?.()
 }
 
 export function onLocaleChange(listener) {
