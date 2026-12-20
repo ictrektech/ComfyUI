@@ -299,6 +299,6 @@ export function buildView() {
   return {
     element: shell, shell, status, error, credentialInfo, urlInput, tokenInput,
     credentialError, credentialOk, saveButton, testButton, refresh, nodesList, deploymentsList,
-    setStatus, showCredential, drawNodes, drawDeployments, showTab
+    setStatus, showCredential, drawNodes, drawDeployments, showTab, getActiveTab: () => activeTab
   }
 }

@@ -1,5 +1,5 @@
 import { FORBIDDEN_TYPES, HEAVY_NODE, MAX_INPUTS, MAX_OUTPUTS, SCALAR_TYPES } from '../constants.js'
-import { isChinese, t } from '../i18n.js'
+import { t } from '../i18n.js'
 
 export function isOutputNode(node) {
   return !!node?.constructor?.nodeData?.output_node
@@ -146,9 +146,7 @@ export function buildCandidate(seedId, data) {
     key: ids.slice().sort().join(','),
     ids,
     summary: candidateSummary(ids, data),
-    detail: isChinese()
-      ? `${ids.length} 个节点 · ${analysis.inputs} 输入 / ${analysis.outputs} 输出`
-      : `${ids.length} nodes · ${analysis.inputs} in / ${analysis.outputs} out`,
+    detail: t('recommendDetail', { count: ids.length, inputs: analysis.inputs, outputs: analysis.outputs }),
     score: ids.length * 3 + heavy * 2 - analysis.inputs - analysis.outputs
   }
 }

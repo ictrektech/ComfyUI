@@ -1,4 +1,4 @@
-import { isChinese, t } from '../i18n.js'
+import { t } from '../i18n.js'
 import { state, updateOverlay } from '../state.js'
 import { app, executableNodes, graphData, selectedNodes } from '../canvas.js'
 import { selectNodeIds } from '../actions.js'
@@ -118,7 +118,7 @@ export function renderToolbar() {
   }
   state.toolbarKey = key
   toolbar.classList.add('visible')
-  toolbar.vosCount.textContent = isChinese() ? `已选 ${ids.length} 个节点` : `${ids.length} nodes selected`
+  toolbar.vosCount.textContent = t('selectedCount', { count: ids.length })
   const options = []
   const none = document.createElement('option')
   none.value = ''
@@ -140,9 +140,7 @@ export function renderToolbar() {
   toolbar.vosComplete.hidden = !completion
   toolbar.vosComplete.disabled = !completion
   if (completion) {
-    toolbar.vosComplete.title = isChinese()
-      ? `补全为 ${completion.ids.length} 个节点的选区`
-      : `Complete selection to ${completion.ids.length} nodes`
+    toolbar.vosComplete.title = t('completeSelectionTitle', { count: completion.ids.length })
   }
   if (info.state === 'mixed') {
     toolbar.vosSelect.disabled = true
@@ -159,9 +157,7 @@ export function renderToolbar() {
     toolbar.vosSelect.disabled = false
     toolbar.vosSelect.value = info.region?.deployment_id || ''
     if (info.state === 'new') {
-      const counts = isChinese()
-        ? `${analysis.inputs} 输入 / ${analysis.outputs} 输出`
-        : `${analysis.inputs} in / ${analysis.outputs} out`
+      const counts = t('selectionCounts', { inputs: analysis.inputs, outputs: analysis.outputs })
       toolbar.vosHint.textContent = `${t('toolbarUnbound')} · ${t('toolbarValid')} · ${counts}`
     } else {
       toolbar.vosHint.textContent = ''

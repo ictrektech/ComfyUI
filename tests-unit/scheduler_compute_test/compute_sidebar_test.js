@@ -140,8 +140,26 @@ window.vosRemoteSelection = {
   assert.ok(deployments.children[1].children[0].children[1].className.includes('vos-tone-danger'))
   assert.equal(deployments.children[1].children[1].textContent, 'BACKEND_FAILED')
   const { t: translate } = await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/compute/i18n.js')).href)
-  global.comfyAPI.app.app.extensionManager.setting = { get: (name) => name === 'Comfy.Locale' ? 'zh' : undefined }
-  assert.equal(translate('title'), '远程计算', 'ComfyUI locale setting selects Chinese')
+  const { t: translateSelection } = await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/i18n.js')).href)
+  let configuredLocale = 'zh'
+  let localeListener
+  global.comfyAPI.app.app.extensionManager.setting = {
+    get: (name) => name === 'Comfy.Locale' ? configuredLocale : undefined,
+    onSettingChanged(listener) { localeListener = listener; return () => { localeListener = undefined } }
+  }
+  assert.equal(translate('title'), '远程计算', 'ComfyUI locale setting selects Simplified Chinese')
+  assert.equal(translateSelection('menu'), '在计算节点执行')
+  configuredLocale = 'zh-TW'
+  assert.equal(translate('title'), '遠端計算', 'ComfyUI locale setting selects Traditional Chinese')
+  assert.equal(translateSelection('menu'), '在計算節點執行')
+  configuredLocale = 'en'
+  assert.equal(translate('title'), 'Remote compute', 'ComfyUI locale setting selects English')
+  const { onLocaleChange } = await import(pathToFileURL(path.resolve(__dirname, '../../vos/remote-compute/i18n.js')).href)
+  let changedTo = null
+  onLocaleChange((locale) => { changedTo = locale })
+  configuredLocale = 'zh-TW'
+  localeListener({ id: 'Comfy.Locale' })
+  assert.equal(changedTo, 'zh-TW', 'locale change notifies rendered UI')
   console.log('compute sidebar test passed')
 })().catch((error) => {
   console.error(error)

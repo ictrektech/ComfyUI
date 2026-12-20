@@ -4,6 +4,7 @@ export const state = {
   loadedGraph: null,
   timer: undefined,
   registered: false,
+  extension: null,
   regionSeq: 0,
   toolbarKey: '',
   toolbar: null,

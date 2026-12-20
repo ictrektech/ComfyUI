@@ -1,4 +1,4 @@
-import { t } from './i18n.js'
+import { onLocaleChange, t } from './i18n.js'
 import { RECOMMEND_COMMAND_ID, REMOTE_COMMAND_ID, SELECTION_COMMANDS } from './constants.js'
 import { state, scheduleOverlay } from './state.js'
 import { app, executableNodes, graphData, selectedNodes } from './canvas.js'
@@ -17,7 +17,7 @@ function registerExtension() {
   if (state.registered) return true
   if (!current?.registerExtension || !current?.extensionManager) return false
   try {
-    current.registerExtension({
+    const extension = {
       name: 'Vos.RemoteSelection',
       commands: [
         {
@@ -99,13 +99,31 @@ function registerExtension() {
         }
         return items
       }
-    })
+    }
+    current.registerExtension(extension)
+    state.extension = extension
     state.registered = true
     return true
   } catch (error) {
     console.error('VOS remote selection registration failed', error)
     return false
   }
+}
+
+function refreshLocale() {
+  const commands = state.extension?.commands
+  if (commands) {
+    const labels = { [REMOTE_COMMAND_ID]: t('menu'), [RECOMMEND_COMMAND_ID]: t('recommendTitle') }
+    for (const command of commands) {
+      if (!labels[command.id]) continue
+      command.label = labels[command.id]
+      command.tooltip = labels[command.id]
+    }
+  }
+  state.toolbarKey = ''
+  state.recommendPanelKey = ''
+  state.sidebarKey = ''
+  scheduleOverlay()
 }
 
 function start() {
@@ -124,6 +142,7 @@ function start() {
   setInterval(refreshPlacements, 30000)
   installQueueWrapperWithRetry()
   hookCanvasWithRetry()
+  onLocaleChange(refreshLocale)
   loadRegions(true)
   scheduleOverlay()
 }

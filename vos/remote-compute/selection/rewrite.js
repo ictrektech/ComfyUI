@@ -117,7 +117,7 @@ export function rewriteRegions(prompt) {
     for (const id of region.selected) delete copy[id]
     copy[region.proxyId] = {
       class_type: 'SchedulerSubgraphCompute',
-      _meta: { title: 'Remote compute · ' + region.placement.label },
+      _meta: { title: t('remoteNodeTitle', { label: region.placement.label }) },
       inputs: {
         placement: region.placement.label,
         graph: JSON.stringify(region.inner),

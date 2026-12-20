@@ -91,7 +91,7 @@ export function buildPanel() {
     try {
       const result = await call('POST', 'compute/credential/test')
       if (!result.ok) throw new Error(explain(result.code))
-      view.credentialOk.textContent = t('connected').replace('%d', result.targets)
+      view.credentialOk.textContent = t('connected', { count: result.targets })
     } catch (exc) {
       view.credentialOk.textContent = ''
       view.credentialError.textContent = exc.message
@@ -106,5 +106,5 @@ export function buildPanel() {
   }
 
   view.refresh.onclick = load
-  return { element: view.element, load, showTab: view.showTab }
+  return { element: view.element, load, showTab: view.showTab, getActiveTab: view.getActiveTab }
 }
