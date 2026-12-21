@@ -28,3 +28,9 @@ For the next upstream release merge its official tag, update `UPSTREAM_VERSION`,
 User and developer instructions are available in VOS under **ComfyUI → API Integration Guide** in Chinese and English.
 
 In **Compute**, choose a V-Scheduler node and deploy the worker. For primary NFS, compatible published image models register once the read-only mount can serve the verified files. For a node-managed Model Hub, the node downloads and verifies the repository itself. The deployment row shows progress and registrations without a manual model entry. The workflow retains the selected placement. While the node changes weight source, new requests wait for a ready placement on that source.
+
+## Store publication via Console
+
+After the GitHub release, the separate `appstore` job uses V-Scheduler's pinned publisher. Restrict the `vos-appstore` environment to the trusted release branch and this app's trigger tags. Set the direct asset manager origin `VOS_APPSTORE_URL` (scheme, host and port only) and the Console login `VOS_CONSOLE_USERNAME` and `VOS_CONSOLE_PASSWORD` in that environment.
+
+The job verifies the GitHub digest and manifest ID `com.ictrek.comfyui`, publishes to `apps-prod` on `stable` via OIDC, then checks the version and downloaded bytes. If publication fails, check the store before retrying only the failed job. Existing versions are never overwritten.
