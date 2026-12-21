@@ -5,6 +5,7 @@ import logging
 from typing import Literal, List
 from collections.abc import Collection
 
+from comfy import model_cache
 from comfy.cli_args import args
 
 supported_pt_extensions: set[str] = {'.ckpt', '.pt', '.pt2', '.bin', '.pth', '.safetensors', '.pkl', '.sft'}
@@ -447,6 +448,23 @@ def filter_files_extensions(files: Collection[str], extensions: Collection[str])
 
 
 
+def _model_cache_path(full_path: str) -> str | None:
+    cache_root = model_cache.root()
+    if cache_root is None:
+        return None
+    models_root = os.path.abspath(models_dir)
+    try:
+        relative = os.path.relpath(os.path.abspath(full_path), models_root)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep) or os.path.isabs(relative):
+            return None
+        cache_path = os.path.abspath(os.path.join(cache_root, relative))
+        if os.path.commonpath([cache_root, cache_path]) != cache_root:
+            return None
+    except ValueError:
+        return None
+    return cache_path
+
+
 def get_full_path(folder_name: str, filename: str) -> str | None:
     """
     Get the full path of a file in a folder, has to be a file
@@ -459,7 +477,12 @@ def get_full_path(folder_name: str, filename: str) -> str | None:
     filename = os.path.relpath(os.path.join("/", filename), "/")
     for x in folders[0]:
         full_path = os.path.join(x, filename)
+        cache_path = _model_cache_path(full_path)
+        if cache_path is not None and model_cache.valid(cache_path):
+            return cache_path
         if os.path.isfile(full_path):
+            if cache_path is not None and os.path.islink(full_path) and model_cache.source_allowed(full_path):
+                return model_cache.cache_file(full_path, cache_path)
             return full_path
         elif os.path.islink(full_path):
             logging.warning("WARNING path {} exists but doesn't link anywhere, skipping.".format(full_path))

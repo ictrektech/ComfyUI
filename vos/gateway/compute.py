@@ -14,6 +14,8 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from comfy import model_cache
+
 from . import config as cfg
 from .credentials import credential_status, save_scheduler_credentials, scheduler_client
 from .model_index import refresh_worker_weights, worker_manifest
@@ -124,6 +126,36 @@ def add_compute(app, gateway):
         scheduler.install(app, transfers, scheduler.Executions(cfg.DATA / "scheduler", local, select_weights),
                           models, os.environ.get(scheduler.CHANNEL_ENV, ""), worker_manifest,
                           (cfg.WORKER or {}).get("drive_token", ""))
+
+        def cache_root():
+            workspace, _ = gateway.workspace(cfg.WORKER_SUBJECT)
+            return workspace / "model-cache"
+
+        def require_worker_auth(request):
+            supplied = request.headers.get("Authorization", "")
+            tokens = (os.environ.get(scheduler.CHANNEL_ENV, ""), (cfg.WORKER or {}).get("drive_token", ""))
+            if not any(token and hmac.compare_digest(supplied, "Bearer " + token) for token in tokens):
+                raise web.HTTPUnauthorized()
+
+        async def model_cache_entries(request):
+            require_worker_auth(request)
+            return web.json_response(await asyncio.to_thread(model_cache.list_entries, cache_root()))
+
+        async def model_cache_clear(request):
+            require_worker_auth(request)
+            return web.json_response(await asyncio.to_thread(model_cache.clear_entries, cache_root()))
+
+        async def model_cache_delete(request):
+            require_worker_auth(request)
+            try:
+                result = await asyncio.to_thread(model_cache.delete_entry, cache_root(), request.match_info["path"])
+            except ValueError:
+                raise web.HTTPBadRequest(reason="invalid model cache path") from None
+            return web.json_response(result)
+
+        app.router.add_get("/scheduler/model-cache", model_cache_entries)
+        app.router.add_delete("/scheduler/model-cache", model_cache_clear)
+        app.router.add_delete("/scheduler/model-cache/{path:.*}", model_cache_delete)
 
         async def worker_api(request):
             """Plain ComfyUI API at the container root, so a distributed worker can call /prompt, /interrupt and /ws."""

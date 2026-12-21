@@ -84,6 +84,9 @@ class WorkerMixin:
                        COMFYUI_INTERNAL_URL=f"http://127.0.0.1:8188{cfg.BASE}",
                        COMFYUI_INTERNAL_TOKEN=cfg.INTERNAL,
                        PYTHONDONTWRITEBYTECODE="1")
+            if cfg.WORKER:
+                env["COMFYUI_MODEL_CACHE"] = str(workspace / "model-cache")
+                env["COMFYUI_MODEL_CACHE_SOURCE"] = str(cfg.SHARED)
             device = os.getenv("COMFYUI_DEVICE", "cpu")
             groups = shared_model_groups()
             if device in {"cuda", "l4t"}:
