@@ -859,6 +859,61 @@ async def test_single_file_pth_upscaler_is_projected(tmp_path):
     }
 
 
+async def test_single_file_checkpoint_is_projected(tmp_path):
+    shared = tmp_path / "shared"
+    snapshot = shared / "export" / "ms" / "owner" / "checkpoint" / "snapshots" / "s1"
+    snapshot.mkdir(parents=True)
+    model = snapshot / "sd.safetensors"
+    header = json.dumps({"model.diffusion_model.input_blocks.0.weight": {},
+                         "first_stage_model.decoder.weight": {},
+                         "cond_stage_model.transformer.weight": {}}).encode()
+    model.write_bytes(len(header).to_bytes(8, "little") + header)
+    (snapshot.parent.parent / "current").symlink_to(snapshot)
+    links = gateway.models.catalog_links([{
+        "status": "ready", "source": "ms",
+        "access_path": "/data/export/ms/owner/checkpoint/current"}], shared)
+    assert links == {
+        Path("checkpoints/ms/owner/checkpoint/sd.safetensors"): model.resolve()
+    }
+
+
+async def test_legacy_checkpoint_ckpt_is_projected(tmp_path):
+    shared = tmp_path / "shared"
+    snapshot = shared / "export" / "hf" / "owner" / "legacy" / "snapshots" / "s1"
+    snapshot.mkdir(parents=True)
+    model = snapshot / "model.ckpt"
+    with zipfile.ZipFile(model, "w") as archive:
+        archive.writestr("archive/data.pkl",
+                          b"model.diffusion_model.input_blocks.0.weight first_stage_model.decoder.weight "
+                          b"cond_stage_model.transformer.weight")
+    (snapshot.parent.parent / "current").symlink_to(snapshot)
+    links = gateway.models.catalog_links([{
+        "status": "ready", "source": "hf",
+        "access_path": "/data/export/hf/owner/legacy/current"}], shared)
+    assert links == {
+        Path("checkpoints/hf/owner/legacy/model.ckpt"): model.resolve()
+    }
+
+
+async def test_checkpoint_alias_keeps_workflow_path(tmp_path):
+    shared = tmp_path / "shared"
+    snapshot = shared / "export" / "ms" / "owner" / "checkpoint" / "snapshots" / "s1"
+    snapshot.mkdir(parents=True)
+    model = snapshot / "sd.safetensors"
+    header = json.dumps({"first_stage_model.decoder.weight": {},
+                         "cond_stage_model.transformer.weight": {}}).encode()
+    model.write_bytes(len(header).to_bytes(8, "little") + header)
+    (snapshot.parent.parent / "current").symlink_to(snapshot)
+    links = gateway.models.catalog_links([{
+        "status": "ready", "source": "ms",
+        "access_path": "/data/export/ms/owner/checkpoint/current"}], shared,
+        [("checkpoints", "sd.safetensors", "ms://owner/checkpoint", "sd.safetensors")])
+    assert links == {
+        Path("checkpoints/ms/owner/checkpoint/sd.safetensors"): model.resolve(),
+        Path("checkpoints/sd.safetensors"): model.resolve(),
+    }
+
+
 async def test_single_file_upscaler_layout_variants(tmp_path):
     prefixed = tmp_path / "prefixed.safetensors"
     header = json.dumps({"module.conv_first.weight": {}, "module.conv_last.weight": {},

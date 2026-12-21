@@ -79,6 +79,11 @@ def _upscale_pickle(data):
     return all(marker in data for marker in (b"body.0.weight", b"body.0.bias", b"body.2.weight", b"body.2.bias"))
 
 
+def _checkpoint_pickle(data):
+    return (b"model.diffusion_model." in data and b"first_stage_model." in data
+            and (b"cond_stage_model." in data or b"conditioner." in data))
+
+
 def torch_category(file):
     # PyTorch zip checkpoints keep state-dict key names in data.pkl; legacy pickle saves keep them in the header.
     try:
@@ -99,6 +104,8 @@ def torch_category(file):
                 data = stream.read(16 * 1024 * 1024)
         except OSError:
             return None
+    if _checkpoint_pickle(data):
+        return "checkpoints"
     return "upscale_models" if _upscale_pickle(data) else None
 
 
@@ -125,6 +132,8 @@ def infer_category(file):
         return "controlnet"
     if prefixes("model.diffusion_model."):
         return "checkpoints" if prefixes("first_stage_model.", "cond_stage_model.", "conditioner.") else "diffusion_models"
+    if prefixes("first_stage_model.") and prefixes("cond_stage_model.", "conditioner."):
+        return "checkpoints"
     if prefixes("double_blocks.", "joint_blocks.", "single_blocks."):
         return "diffusion_models"
     if prefixes("encoder.") and prefixes("decoder.") and prefixes("quant_conv.", "post_quant_conv."):
