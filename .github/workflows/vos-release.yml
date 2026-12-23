@@ -98,3 +98,28 @@ jobs:
         with:
           app-id: com.ictrek.comfyui
           version: ${{ needs.release.outputs.store_version }}
+
+  vai-notify:
+    needs: [release, appstore]
+    if: always()
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/vai_notify.py
+          sparse-checkout-cone-mode: false
+      - name: Report build result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          VAI_FEISHU_CHAT_ID: ${{ secrets.VAI_FEISHU_CHAT_ID }}
+          BUILD_RESULT: ${{ contains(needs.*.result, 'failure') && 'failure' || contains(needs.*.result, 'cancelled') && 'cancelled' || 'success' }}
+        run: python3 -I .github/vai_notify.py
